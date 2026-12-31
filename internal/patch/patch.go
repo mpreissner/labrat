@@ -48,6 +48,9 @@ type Options struct {
 	ConfirmName string `json:"confirm_name,omitempty"` // apply on a PVE node: must equal the node name
 	Snapshot    string `json:"snapshot,omitempty"`     // rollback: snapshot name (default: newest labrat-*)
 	Auto        bool   `json:"auto,omitempty"`         // review: queued after a scan, not asked for by hand
+	// CancelReview confirms that a scan, apply or rollback may cancel the
+	// host's running LLM review. A review still queued is always cancelled.
+	CancelReview bool `json:"cancel_review,omitempty"`
 }
 
 // SnapshotPrefix marks snapshots labrat created (and may prune).
@@ -72,6 +75,7 @@ type Runner struct {
 	queue   chan int64
 	reviews chan int64 // LLM reviews: one worker, so a local model gets one request at a time
 	mu      sync.Mutex
+	cancels map[int64]context.CancelFunc // running review jobs, guarded by mu
 	wg      sync.WaitGroup
 	ctx     context.Context
 	started bool
@@ -114,6 +118,10 @@ func (r *Runner) Wait() { r.wg.Wait() }
 // ErrBusy means the host already has a queued or running job.
 var ErrBusy = errors.New("host already has an active job")
 
+// ErrReviewRunning means the host's LLM review is running and the request did
+// not confirm cancelling it (Options.CancelReview).
+var ErrReviewRunning = fmt.Errorf("%w: an LLM review is running; confirm cancelling it", ErrBusy)
+
 // Enqueue validates and queues a job for a host.
 func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options) (int64, error) {
 	r.mu.Lock()
@@ -123,12 +131,19 @@ func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options)
 		return 0, err
 	}
 	if a, busy := r.Store.ActiveJob(ctx, hostID); busy {
-		// A review still waiting its turn gives way to any other job: the
-		// host's next scan queues a fresh one.
-		if a.Kind != KindReview || a.Status != "queued" || kind == KindReview {
+		// A review gives way to any other job: the host's next scan queues
+		// a fresh one. A queued review is cancelled silently; a running one
+		// only when the request confirms it.
+		if a.Kind != KindReview || kind == KindReview {
 			return 0, ErrBusy
 		}
+		if a.Status == "running" && !opts.CancelReview {
+			return 0, ErrReviewRunning
+		}
 		_ = r.Store.FinishJob(ctx, a.ID, "failed", "cancelled: superseded by a "+kind+" job")
+		if cancel := r.cancels[a.ID]; cancel != nil {
+			cancel()
+		}
 		if _, busy := r.Store.ActiveJob(ctx, hostID); busy {
 			return 0, ErrBusy
 		}
@@ -202,6 +217,24 @@ func (r *Runner) run(ctx context.Context, id int64) {
 	}
 	var opts Options
 	_ = json.Unmarshal([]byte(j.Options), &opts)
+	if j.Kind == KindReview {
+		// Registered before the claim, so a job that supersedes the review
+		// right after it starts can always cancel it.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		r.mu.Lock()
+		if r.cancels == nil {
+			r.cancels = map[int64]context.CancelFunc{}
+		}
+		r.cancels[id] = cancel
+		r.mu.Unlock()
+		defer func() {
+			r.mu.Lock()
+			delete(r.cancels, id)
+			r.mu.Unlock()
+			cancel()
+		}()
+	}
 	if ok, err := r.Store.ClaimJob(ctx, id); err != nil || !ok {
 		return // cancelled while it waited
 	}
@@ -883,6 +916,9 @@ func (r *Runner) review(ctx context.Context, jobID int64, hostID string, opts Op
 	}
 	if err != nil {
 		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err // cancelled by another job: do not store a late result
 	}
 	b, _ := json.Marshal(out)
 	if err := r.Store.SetLLMReview(ctx, h.Scan.ID, string(b)); err != nil {

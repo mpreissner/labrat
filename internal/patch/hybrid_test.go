@@ -3,12 +3,14 @@ package patch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mpreissner/labrat/internal/llm"
 	"github.com/mpreissner/labrat/internal/store"
@@ -240,5 +242,57 @@ func TestHybridManualReviewSkipsCopy(t *testing.T) {
 	rv := e.review(id)
 	if rv.InheritedFrom != nil || rv.Cached != 2 || e.llm.synth != 2 {
 		t.Fatalf("manual review: %+v (synth calls %d)", rv, e.llm.synth)
+	}
+}
+
+// blockingLLM signals each call on started, then waits for its context.
+type blockingLLM struct{ started chan struct{} }
+
+func (b *blockingLLM) Name() string { return "openai/m1" }
+func (b *blockingLLM) Call(ctx context.Context, _, _ string, _ map[string]any) (string, error) {
+	b.started <- struct{}{}
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+// An apply confirmed over a running review cancels the review's model call,
+// and the review stores nothing.
+func TestApplyCancelsRunningReview(t *testing.T) {
+	e := newHybridEnv(t, 1)
+	b := &blockingLLM{started: make(chan struct{}, 1)}
+	e.r.NewReviewer = func(llm.Settings) (llm.Reviewer, error) { return b, nil }
+	scanID := e.scan("lxc/100", upVim, upKernel)
+	rid, err := e.r.Enqueue(e.ctx, "lxc/100", KindReview, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-e.r.reviews
+	done := make(chan struct{})
+	go func() { e.r.run(e.ctx, rid); close(done) }()
+	<-b.started
+
+	if _, err := e.r.Enqueue(e.ctx, "lxc/100", KindApply, Options{}); !errors.Is(err, ErrReviewRunning) {
+		t.Fatalf("unconfirmed apply: %v, want ErrReviewRunning", err)
+	}
+	if _, err := e.r.Enqueue(e.ctx, "lxc/100", KindApply, Options{CancelReview: true}); err != nil {
+		t.Fatalf("confirmed apply: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("review did not stop after cancellation")
+	}
+	j, _ := e.st.Job(e.ctx, rid)
+	if j.Status != "failed" || j.Error != "cancelled: superseded by a apply job" {
+		t.Errorf("review job = %s %q, want failed/cancelled", j.Status, j.Error)
+	}
+	if sc, _ := e.st.Scan(e.ctx, scanID); sc.LLMReview != "" {
+		t.Errorf("cancelled review stored %q", sc.LLMReview)
+	}
+	e.r.mu.Lock()
+	n := len(e.r.cancels)
+	e.r.mu.Unlock()
+	if n != 0 {
+		t.Errorf("%d cancel funcs left registered", n)
 	}
 }

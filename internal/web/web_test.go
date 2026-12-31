@@ -302,3 +302,45 @@ func TestHybridLLMUI(t *testing.T) {
 		t.Fatalf("cache not cleared: %d", n)
 	}
 }
+
+// A running LLM review does not lock the host: scan and apply stay enabled,
+// warn that they cancel the review, and cancel it once confirmed.
+func TestRunningReviewDoesNotGate(t *testing.T) {
+	ts, st, c := newTestServer(t)
+	ctx := context.Background()
+	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
+	_ = st.SetSetting(ctx, "llm_provider", "openai")
+	_ = st.SetSetting(ctx, "llm_model", "m1")
+	rid, _ := st.CreateJob(ctx, "qemu/101", patch.KindReview, patch.Options{})
+	_ = st.StartJob(ctx, rid)
+
+	_, body := get(t, c, ts.URL+"/hosts/qemu/101")
+	for _, want := range []string{
+		`data-confirm="The LLM review of web01 is running and will be cancelled. Apply all pending updates to web01?"`,
+		`data-confirm="The LLM review of web01 is running and will be cancelled. Scan web01 anyway?"`,
+		`<input type="hidden" name="cancel_review" value="1">`,
+		`<button class="danger" >Apply 1 updates</button>`,
+		`<button disabled>LLM review</button>`,
+		"Scanning, applying or rolling back now cancels it.",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("host page lacks %q", want)
+		}
+	}
+
+	// Without the confirmation the apply is refused and the review keeps running.
+	form := url.Values{"reboot": {"never"}}
+	if r := post(t, c, ts, "/hosts/qemu/101/apply", form, ts.URL); !strings.Contains(r.Header.Get("Location"), "err=") {
+		t.Fatalf("unconfirmed apply redirected to %q", r.Header.Get("Location"))
+	}
+	if j, _ := st.Job(ctx, rid); j.Status != "running" {
+		t.Fatalf("review status %s after refused apply", j.Status)
+	}
+	form.Set("cancel_review", "1")
+	if r := post(t, c, ts, "/hosts/qemu/101/apply", form, ts.URL); !strings.HasPrefix(r.Header.Get("Location"), "/jobs/") {
+		t.Fatalf("confirmed apply redirected to %q", r.Header.Get("Location"))
+	}
+	if j, _ := st.Job(ctx, rid); j.Status != "failed" || !strings.Contains(j.Error, "cancelled") {
+		t.Errorf("review = %s %q, want failed/cancelled", j.Status, j.Error)
+	}
+}

@@ -4,14 +4,16 @@
 <div class="titlebar">
   <h1>{{$h.Name}}</h1>
   <div class="actions">
-    {{if .LLM}}{{if $s}}<form method="post" action="/hosts/{{$h.ID}}/review" class="inline"><button {{if .Busy}}disabled{{end}}>LLM review</button></form>{{end}}{{end}}
-    <form method="post" action="/hosts/{{$h.ID}}/scan" class="inline">
+    {{if .LLM}}{{if $s}}<form method="post" action="/hosts/{{$h.ID}}/review" class="inline"><button {{if or .Busy .Reviewing}}disabled{{end}}>LLM review</button></form>{{end}}{{end}}
+    <form method="post" action="/hosts/{{$h.ID}}/scan" class="inline"{{if .Reviewing}} data-confirm="{{template "reviewwarn" .}} Scan {{$h.Name}} anyway?"{{end}}>
+      {{if .Reviewing}}<input type="hidden" name="cancel_review" value="1">{{end}}
       <label class="check"><input type="checkbox" name="refresh" value="1" checked> refresh metadata</label>
       <button class="primary" {{if or .Busy (not $h.InScope)}}disabled{{end}}>Scan</button>
     </form>
   </div>
 </div>
 {{if .Busy}}<div class="flash">Job <a href="/jobs/{{.ActiveJob.ID}}">#{{.ActiveJob.ID}} {{.ActiveJob.Kind}}</a> is {{.ActiveJob.Status}}.</div>{{end}}
+{{if .Reviewing}}<div class="flash">LLM review <a href="/jobs/{{.ActiveJob.ID}}">#{{.ActiveJob.ID}}</a> is {{.ActiveJob.Status}}. Scanning, applying or rolling back now cancels it.</div>{{end}}
 
 <dl class="facts">
   <div><dt>Kind</dt><dd>{{$h.Kind}}{{if $h.VMID}} {{$h.VMID}}{{end}}</dd></div>
@@ -49,7 +51,8 @@
 {{if and $s $h.InScope (eq $s.Status "ok")}}
 <section class="card">
   <h2>Apply updates</h2>
-  <form method="post" action="/hosts/{{$h.ID}}/apply" class="stack" data-confirm="Apply all pending updates to {{$h.Name}}?">
+  <form method="post" action="/hosts/{{$h.ID}}/apply" class="stack" data-confirm="{{if .Reviewing}}{{template "reviewwarn" .}} {{end}}Apply all pending updates to {{$h.Name}}?">
+    {{if .Reviewing}}<input type="hidden" name="cancel_review" value="1">{{end}}
     {{if eq $h.Kind "node"}}
       <p class="warnline">Proxmox nodes cannot be snapshotted and are never rebooted by labrat. Migrate or stop guests first if a kernel or QEMU update is pending.</p>
       <label>Type the node name <code>{{$h.Name}}</code> to confirm<input name="confirm_name" autocomplete="off" required></label>
@@ -76,7 +79,8 @@
   <h2>Snapshots</h2>
   {{with .SnapErr}}<p class="muted">Could not list snapshots: {{.}}</p>{{end}}
   {{if .Snapshots}}
-  <form method="post" action="/hosts/{{$h.ID}}/rollback" class="stack" data-confirm="Roll {{$h.Name}} back? Everything since the snapshot is lost.">
+  <form method="post" action="/hosts/{{$h.ID}}/rollback" class="stack" data-confirm="{{if .Reviewing}}{{template "reviewwarn" .}} {{end}}Roll {{$h.Name}} back? Everything since the snapshot is lost.">
+    {{if .Reviewing}}<input type="hidden" name="cancel_review" value="1">{{end}}
     <label>Roll back to
       <select name="snapshot">{{range .Snapshots}}<option value="{{.Name}}">{{.Name}} ({{ts .SnapTime}})</option>{{end}}</select>
     </label>
@@ -178,3 +182,5 @@
   <p class="muted small">You can also tag the guest <code>labrat-ignore</code> in Proxmox.</p>
 </section>
 {{end}}
+
+{{define "reviewwarn"}}The LLM review of {{.D.Host.Name}} is {{.ActiveJob.Status}} and will be cancelled.{{end}}

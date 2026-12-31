@@ -802,8 +802,11 @@ func (s *Store) SetJobSnapshot(ctx context.Context, id int64, snap string) error
 	return err
 }
 
+// FinishJob records a job's outcome. A job that has already finished keeps
+// its first outcome, so a review cancelled by another job stays cancelled
+// when its worker winds down.
 func (s *Store) FinishJob(ctx context.Context, id int64, status, errMsg string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET status=?, error=?, finished_at=? WHERE id=?`, status, errMsg, now(), id)
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET status=?, error=?, finished_at=? WHERE id=? AND status IN ('queued','running')`, status, errMsg, now(), id)
 	return err
 }
 

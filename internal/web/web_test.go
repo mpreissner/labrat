@@ -228,3 +228,77 @@ func TestAPIToken(t *testing.T) {
 		t.Fatalf("bad token = %d", resp2.StatusCode)
 	}
 }
+
+func TestHybridLLMUI(t *testing.T) {
+	ts, st, c := newTestServer(t)
+	ctx := context.Background()
+	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
+
+	// Hybrid is the default mode and the rules shortcut is on.
+	_, body := get(t, c, ts.URL+"/settings")
+	if !strings.Contains(body, `<option value="hybrid" selected>`) || !strings.Contains(body, `name="rules_synth" value="1" checked`) {
+		t.Fatal("settings page does not default to hybrid with the rules shortcut on")
+	}
+	form := url.Values{"provider": {"openai"}, "model": {"m1"}, "base_url": {"http://llm.lan/v1"}, "mode": {"host"}}
+	post(t, c, ts, "/settings/llm", form, ts.URL)
+	if st.Setting(ctx, "llm_mode") != "host" || st.Setting(ctx, "llm_rules_synth") != "0" {
+		t.Fatalf("mode=%q rules=%q", st.Setting(ctx, "llm_mode"), st.Setting(ctx, "llm_rules_synth"))
+	}
+	form.Set("mode", "bogus")
+	if r := post(t, c, ts, "/settings/llm", form, ts.URL); !strings.Contains(r.Header.Get("Location"), "err=") {
+		t.Fatal("unknown mode accepted")
+	}
+	form.Set("mode", "hybrid")
+	form.Set("rules_synth", "1")
+	post(t, c, ts, "/settings/llm", form, ts.URL)
+
+	// A cached evaluation for the configured model shows in the updates table and the API.
+	key := store.EvalKey{Distro: "Debian:13", Unit: "openssl", From: "3.0.1", To: "3.0.2", Action: "upgrade"}
+	if err := st.PutUpdateEvals(ctx, "openai/m1", llm.PromptVersion, map[store.EvalKey]store.UpdateEval{key: {Risk: "medium", Note: "TLS <library>", Watch: []string{"restart nginx"}}}); err != nil {
+		t.Fatal(err)
+	}
+	h, _ := st.Host(ctx, "qemu/101")
+	b, _ := json.Marshal(llm.Review{Risk: "low", Summary: "fine", Mode: "hybrid", InheritedFrom: &llm.Ref{HostID: "lxc/300", Host: "twin", Scan: 7}})
+	_ = st.SetLLMReview(ctx, h.Scan.ID, string(b))
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101")
+	for _, w := range []string{"<th>LLM</th>", "TLS &lt;library&gt;", "watch: restart nginx", `Copied from <a href="/hosts/lxc/300">twin</a> (scan 7)`} {
+		if !strings.Contains(body, w) {
+			t.Errorf("host page missing %q", w)
+		}
+	}
+	tok := "lr_test"
+	_ = st.SetSetting(ctx, "api_token_hash", hashToken(tok))
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/hosts/qemu/101", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Updates []struct {
+			Name    string            `json:"name"`
+			LLMEval *store.UpdateEval `json:"llm_eval"`
+		} `json:"updates"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if len(out.Updates) != 1 || out.Updates[0].Name != "openssl" || out.Updates[0].LLMEval == nil || out.Updates[0].LLMEval.Risk != "medium" {
+		t.Fatalf("api updates: %+v", out.Updates)
+	}
+
+	// Another model has no evaluations: no LLM column.
+	form.Set("model", "m2")
+	post(t, c, ts, "/settings/llm", form, ts.URL)
+	if _, body = get(t, c, ts.URL+"/hosts/qemu/101"); strings.Contains(body, "<th>LLM</th>") {
+		t.Error("LLM column shown for a model with no evaluations")
+	}
+
+	// Clearing the cache.
+	if _, body = get(t, c, ts.URL+"/settings"); !strings.Contains(body, "1 cached update evaluations") {
+		t.Error("settings page does not show the cache size")
+	}
+	post(t, c, ts, "/settings/llm-cache", nil, ts.URL)
+	if n := st.CountUpdateEvals(ctx); n != 0 {
+		t.Fatalf("cache not cleared: %d", n)
+	}
+}

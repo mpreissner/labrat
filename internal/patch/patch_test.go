@@ -225,6 +225,7 @@ func TestAutoReviewReuse(t *testing.T) {
 	}
 	_ = st.SetSetting(ctx, "llm_auto", "1")
 	_ = st.SetSetting(ctx, "llm_provider", "openai")
+	_ = st.SetSetting(ctx, "llm_mode", "host")
 	scan := func(updates ...store.Update) int64 {
 		id, err := st.StartScan(ctx, "qemu/101")
 		if err != nil {

@@ -190,11 +190,14 @@ func (s *Server) scanAll(w http.ResponseWriter, r *http.Request) {
 // ---- host ----
 
 type hostDetail struct {
-	Host      *store.Host
-	Updates   []store.Update
-	Vulns     []*store.Vuln
-	Jobs      []*store.Job
-	Review    *llm.Review
+	Host    *store.Host
+	Updates []store.Update
+	Vulns   []*store.Vuln
+	Jobs    []*store.Job
+	Review  *llm.Review
+	// Evals holds the cached per-update LLM evaluation for the configured
+	// model, aligned with Updates; nil when there are none.
+	Evals     []*store.UpdateEval
 	LastError *store.Scan
 	// Containers seen by the latest scan; ImageVulns holds the worst
 	// findings per image ID (at most maxImageVulns), ImageVulnMore the rest's count.
@@ -235,6 +238,9 @@ func (s *Server) loadHost(ctx context.Context, id string) (*hostDetail, error) {
 				vs = vs[:maxImageVulns]
 			}
 			d.ImageVulns[c.ImageID] = vs
+		}
+		if d.Evals, err = s.updateEvals(ctx, h.Scan, d.Updates); err != nil {
+			return nil, err
 		}
 		if h.Scan.LLMReview != "" {
 			var rv llm.Review
@@ -284,6 +290,31 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 		"Title": d.Host.Name, "D": d, "Snapshots": snaps, "SnapErr": snapErr,
 		"Busy": busy, "ActiveJob": active, "LLM": s.llmEnabled(r.Context()),
 	})
+}
+
+// updateEvals looks up the cached evaluation of each update for the
+// configured model. The result is aligned with updates, or nil when the LLM
+// is off or nothing is cached.
+func (s *Server) updateEvals(ctx context.Context, sc *store.Scan, updates []store.Update) ([]*store.UpdateEval, error) {
+	if !s.llmEnabled(ctx) || len(updates) == 0 {
+		return nil, nil
+	}
+	distro := llm.Distro(sc)
+	keys := make([]store.EvalKey, len(updates))
+	for i, u := range updates {
+		keys[i] = llm.UnitKey(distro, u)
+	}
+	got, err := s.Store.UpdateEvals(ctx, llm.ModelKey(s.Runner.LLMSettings(ctx)), llm.PromptVersion, keys)
+	if err != nil || len(got) == 0 {
+		return nil, err
+	}
+	out := make([]*store.UpdateEval, len(updates))
+	for i, k := range keys {
+		if e, ok := got[k]; ok {
+			out[i] = &e
+		}
+	}
+	return out, nil
 }
 
 func (s *Server) llmEnabled(ctx context.Context) bool {
@@ -403,6 +434,9 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		"BaseURL":   s.Store.Setting(ctx, "llm_base_url"),
 		"Effort":    s.Store.Setting(ctx, "llm_effort"),
 		"Auto":      s.Store.Setting(ctx, "llm_auto") == "1",
+		"Mode":      s.Store.Setting(ctx, "llm_mode"),
+		"RulesOff":  s.Store.Setting(ctx, "llm_rules_synth") == "0",
+		"EvalCount": s.Store.CountUpdateEvals(ctx),
 		"KeySet":    s.Store.Setting(ctx, "llm_api_key") != "",
 		"EnvKey":    s.Runner.LLMKeyEnv != "",
 		"Keep":      s.Store.Setting(ctx, "snapshot_keep"),
@@ -454,12 +488,19 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 		if p == "openai" && (base == "" || strings.TrimSpace(r.FormValue("model")) == "") {
 			err = errors.New("OpenAI-compatible endpoints need a base URL and a model name")
 		}
+		mode := r.FormValue("mode")
+		if mode != "hybrid" && mode != "host" {
+			err = errors.New("unknown review mode")
+		}
 		if err == nil {
-			auto := "0"
+			auto, rules := "0", "0"
 			if r.FormValue("auto") == "1" {
 				auto = "1"
 			}
-			for k, v := range map[string]string{"llm_provider": p, "llm_model": strings.TrimSpace(r.FormValue("model")), "llm_base_url": base, "llm_effort": effort, "llm_auto": auto} {
+			if r.FormValue("rules_synth") == "1" {
+				rules = "1"
+			}
+			for k, v := range map[string]string{"llm_provider": p, "llm_model": strings.TrimSpace(r.FormValue("model")), "llm_base_url": base, "llm_effort": effort, "llm_auto": auto, "llm_mode": mode, "llm_rules_synth": rules} {
 				if err = set(k, v); err != nil {
 					break
 				}
@@ -472,6 +513,10 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 				err = set("llm_api_key", k)
 			}
 		}
+	case "llm-cache":
+		n := s.Store.CountUpdateEvals(ctx)
+		err = s.Store.ClearUpdateEvals(ctx)
+		msg = fmt.Sprintf("Cleared %d cached LLM evaluations", n)
 	case "general":
 		n, e := strconv.Atoi(r.FormValue("snapshot_keep"))
 		if e != nil || n < 1 || n > 20 {

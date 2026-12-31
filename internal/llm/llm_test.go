@@ -56,7 +56,7 @@ func TestOpenAICompatibleRetriesWithoutResponseFormat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := rv.Review(context.Background(), "prompt")
+	r, err := ReviewHost(context.Background(), rv, "prompt")
 	if err != nil {
 		t.Fatal(err)
 	}

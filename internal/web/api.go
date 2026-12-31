@@ -41,6 +41,12 @@ func (s *Server) apiHosts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, out)
 }
 
+// apiUpdate is a pending update with its cached LLM evaluation, if any.
+type apiUpdate struct {
+	store.Update
+	LLMEval *store.UpdateEval `json:"llm_eval,omitempty"`
+}
+
 func (s *Server) apiHost(w http.ResponseWriter, r *http.Request) {
 	id, err := hostIDFromPath(r)
 	if err != nil {
@@ -52,8 +58,15 @@ func (s *Server) apiHost(w http.ResponseWriter, r *http.Request) {
 		apiError(w, err)
 		return
 	}
+	updates := make([]apiUpdate, len(d.Updates))
+	for i, u := range d.Updates {
+		updates[i].Update = u
+		if d.Evals != nil {
+			updates[i].LLMEval = d.Evals[i]
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"host": d.Host, "in_scope": d.Host.InScope(), "updates": d.Updates, "vulns": d.Vulns,
+		"host": d.Host, "in_scope": d.Host.InScope(), "updates": updates, "vulns": d.Vulns,
 		"jobs": d.Jobs, "review": d.Review, "last_error": d.LastError,
 		"containers": d.Containers, "image_vulns": d.ImageVulns,
 	})

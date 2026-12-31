@@ -17,7 +17,7 @@
 
 <section class="card">
   <h2>LLM review</h2>
-  <p class="muted">Optional second opinion on patch risk. It only advises and never starts jobs. The prompt contains host names, package lists and running services.</p>
+  <p class="muted">Optional second opinion on patch risk. It only advises and never starts jobs. Host mode sends host names, package lists and running services; hybrid mode sends package upgrades, and a summary prompt with the host's kind, tags and running services but not its name.</p>
   <form method="post" action="/settings/llm" class="stack">
     <label>Provider
       <select name="provider">
@@ -35,8 +35,19 @@
     </label>
     <label>API key<input type="password" name="api_key" autocomplete="off" placeholder="{{if .KeySet}}stored; leave empty to keep{{else if .EnvKey}}using LABRAT_LLM_API_KEY{{else}}not set{{end}}"></label>
     {{if .KeySet}}<label class="check"><input type="checkbox" name="clear_key" value="1"> remove stored key</label>{{end}}
+    <label>Review mode
+      <select name="mode">
+        <option value="hybrid" {{if ne .Mode "host"}}selected{{end}}>Hybrid: evaluate each update once, reuse across hosts</option>
+        <option value="host" {{if eq .Mode "host"}}selected{{end}}>Host: one full prompt per host</option>
+      </select>
+    </label>
+    <label class="check"><input type="checkbox" name="rules_synth" value="1" {{if not .RulesOff}}checked{{end}}> hybrid: skip the summary call when every update is low risk</label>
     <label class="check"><input type="checkbox" name="auto" value="1" {{if .Auto}}checked{{end}}> review automatically after each scan with pending updates</label>
     <button class="primary">Save</button>
+  </form>
+  <form method="post" action="/settings/llm-cache" class="row" data-confirm="Clear all cached LLM evaluations? Hosts are re-evaluated on their next review.">
+    <span class="muted">{{.EvalCount}} cached update evaluations</span>
+    <button {{if not .EvalCount}}disabled{{end}}>Clear cache</button>
   </form>
 </section>
 

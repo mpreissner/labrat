@@ -47,6 +47,7 @@ type Options struct {
 	Reboot      string `json:"reboot,omitempty"`       // apply: never | if-required | always
 	ConfirmName string `json:"confirm_name,omitempty"` // apply on a PVE node: must equal the node name
 	Snapshot    string `json:"snapshot,omitempty"`     // rollback: snapshot name (default: newest labrat-*)
+	Auto        bool   `json:"auto,omitempty"`         // review: queued after a scan, not asked for by hand
 }
 
 // SnapshotPrefix marks snapshots labrat created (and may prune).
@@ -65,6 +66,8 @@ type Runner struct {
 	// LLMKeyEnv is the API key from the environment, used when the
 	// llm_api_key setting is empty.
 	LLMKeyEnv string
+	// NewReviewer builds the LLM client; nil means llm.New. Tests swap it.
+	NewReviewer func(llm.Settings) (llm.Reviewer, error)
 
 	queue   chan int64
 	reviews chan int64 // LLM reviews: one worker, so a local model gets one request at a time
@@ -221,7 +224,7 @@ func (r *Runner) run(ctx context.Context, id int64) {
 		case KindRollback:
 			err = r.rollback(ctx, j, h, opts)
 		case KindReview:
-			err = r.review(ctx, id, h.ID)
+			err = r.review(ctx, id, h.ID, opts)
 		default:
 			err = fmt.Errorf("unknown job kind %q", j.Kind)
 		}
@@ -714,19 +717,46 @@ func (r *Runner) LLMSettings(ctx context.Context) llm.Settings {
 	return s
 }
 
+// llmEnabled reports whether a provider is configured.
+func (r *Runner) llmEnabled(ctx context.Context) bool {
+	p := r.Store.Setting(ctx, "llm_provider")
+	return p != "" && p != "none"
+}
+
+// hybridMode reports whether reviews use the per-update cache (the default)
+// rather than one prompt per host.
+func (r *Runner) hybridMode(ctx context.Context) bool {
+	m := r.Store.Setting(ctx, "llm_mode")
+	return m == "" || m == "hybrid"
+}
+
+// fingerprintWindow is how old a review may be and still be copied to a host
+// whose review inputs are identical.
+const fingerprintWindow = 30 * 24 * time.Hour
+
 // autoReview queues an LLM review after a successful scan, when automatic
 // reviews are on and the host has pending updates.
 func (r *Runner) autoReview(ctx context.Context, scanJobID int64, hostID string) {
-	if r.Store.Setting(ctx, "llm_auto") != "1" || r.Store.Setting(ctx, "llm_provider") == "" || r.Store.Setting(ctx, "llm_provider") == "none" {
+	if r.Store.Setting(ctx, "llm_auto") != "1" || !r.llmEnabled(ctx) {
 		return
 	}
 	h, err := r.Store.Host(ctx, hostID)
 	if err != nil || h.Scan == nil || h.Scan.Status != "ok" || h.Scan.UpdateCount == 0 {
 		return
 	}
-	// Reuse the last review when the pending updates have not changed, so a
-	// rescan does not tie up the model for the same answer.
-	if prevID, review, err := r.Store.PreviousReview(ctx, hostID, h.Scan.ID); err == nil {
+	if r.hybridMode(ctx) {
+		// Copy a recent review of identical inputs (this host's last scan
+		// or another host's) without queueing a job at all.
+		if updates, err := r.Store.Updates(ctx, h.Scan.ID); err == nil {
+			fp := llm.Fingerprint(llm.ModelKey(r.LLMSettings(ctx)), h, h.Scan, updates)
+			if m, err := r.copyReview(ctx, h, fp); err == nil {
+				r.logf(ctx, scanJobID, "review inputs match scan %d of %s; copied its llm review", m.ScanID, m.HostName)
+				return
+			}
+		}
+	} else if prevID, review, err := r.Store.PreviousReview(ctx, hostID, h.Scan.ID); err == nil {
+		// Reuse the last review when the pending updates have not changed,
+		// so a rescan does not tie up the model for the same answer.
 		cur, err1 := r.Store.Updates(ctx, h.Scan.ID)
 		prev, err2 := r.Store.Updates(ctx, prevID)
 		if err1 == nil && err2 == nil && sameUpdates(cur, prev) {
@@ -736,12 +766,42 @@ func (r *Runner) autoReview(ctx context.Context, scanJobID int64, hostID string)
 			}
 		}
 	}
-	id, err := r.Enqueue(ctx, hostID, KindReview, Options{})
+	id, err := r.Enqueue(ctx, hostID, KindReview, Options{Auto: true})
 	if err != nil {
 		r.logf(ctx, scanJobID, "warning: could not queue llm review: %v", err)
 		return
 	}
 	r.logf(ctx, scanJobID, "queued llm review as job %d", id)
+}
+
+// copyReview stores, for the host's latest scan, a recent review whose
+// fingerprint matches, marked with where it came from.
+func (r *Runner) copyReview(ctx context.Context, h *store.Host, fp string) (*store.FingerprintMatch, error) {
+	m, err := r.Store.ReviewByFingerprint(ctx, fp, fingerprintWindow, h.Scan.ID)
+	if err != nil {
+		return nil, err
+	}
+	var rv llm.Review
+	if err := json.Unmarshal([]byte(m.Review), &rv); err != nil {
+		return nil, err
+	}
+	if rv.Synth == "rules" && r.Store.Setting(ctx, "llm_rules_synth") == "0" {
+		return nil, errors.New("matching review was written by rule, and the rules shortcut is off")
+	}
+	// A copy of a copy still points at the review the model wrote.
+	if rv.InheritedFrom == nil && m.HostID != h.ID {
+		rv.InheritedFrom = &llm.Ref{HostID: m.HostID, Host: m.HostName, Scan: m.ScanID}
+	}
+	if rv.InheritedFrom != nil && rv.InheritedFrom.HostID == h.ID {
+		rv.InheritedFrom = nil
+	}
+	rv.Evaluated, rv.Cached, rv.Skipped = 0, 0, 0
+	b, _ := json.Marshal(rv)
+	if err := r.Store.SetLLMReview(ctx, h.Scan.ID, string(b)); err != nil {
+		return nil, err
+	}
+	_ = r.Store.SetReviewFingerprint(ctx, h.Scan.ID, fp)
+	return m, nil
 }
 
 // sameUpdates reports whether two scans offer the same set of updates.
@@ -766,7 +826,14 @@ func sameUpdates(a, b []store.Update) bool {
 	return true
 }
 
-func (r *Runner) review(ctx context.Context, jobID int64, hostID string) error {
+func (r *Runner) newReviewer(s llm.Settings) (llm.Reviewer, error) {
+	if r.NewReviewer != nil {
+		return r.NewReviewer(s)
+	}
+	return llm.New(s)
+}
+
+func (r *Runner) review(ctx context.Context, jobID int64, hostID string, opts Options) error {
 	h, err := r.Store.Host(ctx, hostID)
 	if err != nil {
 		return err
@@ -777,7 +844,8 @@ func (r *Runner) review(ctx context.Context, jobID int64, hostID string) error {
 	if h.Scan.Status != "ok" {
 		return errors.New("host platform is unsupported")
 	}
-	rev, err := llm.New(r.LLMSettings(ctx))
+	settings := r.LLMSettings(ctx)
+	rev, err := r.newReviewer(settings)
 	if err != nil {
 		return err
 	}
@@ -793,8 +861,26 @@ func (r *Runner) review(ctx context.Context, jobID int64, hostID string) error {
 	if err != nil {
 		return err
 	}
-	r.logf(ctx, jobID, "requesting review from %s", rev.Name())
-	out, err := rev.Review(ctx, llm.BuildPrompt(h, h.Scan, updates, vulns))
+	var out *llm.Review
+	var fp string
+	if r.hybridMode(ctx) {
+		fp = llm.Fingerprint(llm.ModelKey(settings), h, h.Scan, updates)
+		// A queued automatic review may find a matching review that finished
+		// while it waited. A review asked for by hand always runs.
+		if opts.Auto {
+			if m, err := r.copyReview(ctx, h, fp); err == nil {
+				r.logf(ctx, jobID, "review inputs match scan %d of %s; copied its llm review", m.ScanID, m.HostName)
+				return nil
+			}
+		}
+		out, err = r.hybridReview(ctx, jobID, rev, h, updates, vulns)
+	} else {
+		r.logf(ctx, jobID, "requesting review from %s", rev.Name())
+		out, err = llm.ReviewHost(ctx, rev, llm.BuildPrompt(h, h.Scan, updates, vulns))
+		if out != nil {
+			out.Mode = "host"
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -802,8 +888,86 @@ func (r *Runner) review(ctx context.Context, jobID int64, hostID string) error {
 	if err := r.Store.SetLLMReview(ctx, h.Scan.ID, string(b)); err != nil {
 		return err
 	}
+	if fp != "" {
+		if err := r.Store.SetReviewFingerprint(ctx, h.Scan.ID, fp); err != nil {
+			r.logf(ctx, jobID, "warning: could not store review fingerprint: %v", err)
+		}
+	}
 	r.logf(ctx, jobID, "llm verdict: %s — %s", out.Risk, out.Summary)
 	return nil
+}
+
+// hybridReview evaluates each update unit once per model (reusing cached
+// evaluations from any host), then turns the evaluations into a host review:
+// by rule when every unit is low risk, otherwise with one short model call.
+func (r *Runner) hybridReview(ctx context.Context, jobID int64, rev llm.Reviewer, h *store.Host, updates []store.Update, vulns []*store.Vuln) (*llm.Review, error) {
+	units := llm.GroupUnits(llm.Distro(h.Scan), updates)
+	keys := make([]store.EvalKey, len(units))
+	for i, u := range units {
+		keys[i] = u.Key
+	}
+	modelKey := rev.Name()
+	cached, err := r.Store.UpdateEvals(ctx, modelKey, llm.PromptVersion, keys)
+	if err != nil {
+		return nil, err
+	}
+	evals := make([]*store.UpdateEval, len(units))
+	var todo []llm.Unit
+	var todoIdx []int
+	for i, u := range units {
+		if e, ok := cached[u.Key]; ok {
+			evals[i] = &e
+		} else {
+			todo = append(todo, u)
+			todoIdx = append(todoIdx, i)
+		}
+	}
+	nCached := len(units) - len(todo)
+	r.logf(ctx, jobID, "%d update units: %d cached, %d to evaluate with %s", len(units), nCached, len(todo), modelKey)
+
+	skipped := 0
+	if len(todo) > 0 {
+		got, evalErr := llm.EvaluateUnits(ctx, rev, todo)
+		fresh := map[store.EvalKey]store.UpdateEval{}
+		for j, e := range got {
+			if e != nil {
+				evals[todoIdx[j]] = e
+				fresh[todo[j].Key] = *e
+			}
+		}
+		// Keep what the model did answer, even when a later batch failed.
+		if len(fresh) > 0 {
+			if err := r.Store.PutUpdateEvals(ctx, modelKey, llm.PromptVersion, fresh); err != nil {
+				r.logf(ctx, jobID, "warning: could not cache evaluations: %v", err)
+			}
+		}
+		if evalErr != nil {
+			return nil, fmt.Errorf("evaluating updates (%d of %d cached for next time): %w", len(fresh), len(todo), evalErr)
+		}
+		skipped = len(todo) - len(fresh)
+		if skipped > 0 {
+			r.logf(ctx, jobID, "warning: the model gave no usable evaluation for %d units; the summary uses their heuristic scores", skipped)
+		}
+	}
+
+	var out *llm.Review
+	if r.Store.Setting(ctx, "llm_rules_synth") != "0" && llm.RulesApply(h, h.Scan, units, evals) {
+		r.logf(ctx, jobID, "every update is low risk; summarised by rule without a model call")
+		out = llm.RulesReview(h.Scan, units, evals)
+		out.CreatedAt = time.Now().Unix()
+	} else {
+		r.logf(ctx, jobID, "requesting summary from %s", modelKey)
+		out, err = llm.Synthesize(ctx, rev, llm.BuildSynthesisPrompt(h, h.Scan, units, evals, vulns))
+		if err != nil {
+			return nil, err
+		}
+		out.Synth = "llm"
+	}
+	out.Mode = "hybrid"
+	out.Evaluated = len(todo) - skipped
+	out.Cached = nCached
+	out.Skipped = skipped
+	return out, nil
 }
 
 // ---- inventory & schedule ----
@@ -891,7 +1055,7 @@ func (r *Runner) scanHosts(ctx context.Context, refresh bool, minAge time.Durati
 // daily and prunes old jobs. It blocks until ctx is cancelled.
 func (r *Runner) Schedule(ctx context.Context, interval time.Duration) {
 	kevEvery := 24 * time.Hour
-	var lastKEV time.Time
+	var lastKEV, lastEvalPrune time.Time
 	tick := func() {
 		if time.Since(lastKEV) >= kevEvery || r.Store.KEVCount(ctx) == 0 {
 			if n, err := r.Vuln.RefreshKEV(ctx); err != nil {
@@ -913,6 +1077,16 @@ func (r *Runner) Schedule(ctx context.Context, interval time.Duration) {
 		}
 		_ = r.Store.PruneJobs(ctx, 30*24*time.Hour)
 		_ = r.Store.PurgeSessions(ctx)
+		if time.Since(lastEvalPrune) >= 24*time.Hour {
+			if n, err := r.Store.PruneUpdateEvals(ctx, 90*24*time.Hour); err != nil {
+				slog.Warn("pruning llm evaluations failed", "err", err)
+			} else {
+				lastEvalPrune = time.Now()
+				if n > 0 {
+					slog.Info("pruned unused llm evaluations", "count", n)
+				}
+			}
+		}
 	}
 	tick()
 	// Check hourly; each tick scans only the hosts that are due, so a restart

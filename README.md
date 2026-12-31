@@ -81,8 +81,12 @@ Then, for either version:
 ```sh
 pveum user add labrat@pve --comment "labrat patch manager"
 pveum user token add labrat@pve labrat --privsep 1     # prints the secret once
+pveum acl modify / --users labrat@pve --roles Labrat
 pveum acl modify / --tokens 'labrat@pve!labrat' --roles Labrat
 ```
+
+A token created with `--privsep 1` only gets permissions that both it and its user hold, so the role
+must be granted to both. Granting it to only one gives the token no permissions at all.
 
 Set `LABRAT_PVE_TOKEN_ID=labrat@pve!labrat` and `LABRAT_PVE_TOKEN_SECRET=<secret>`.
 

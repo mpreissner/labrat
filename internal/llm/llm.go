@@ -3,6 +3,7 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -101,7 +102,24 @@ type Settings struct {
 	BaseURL  string
 	APIKey   string
 	Effort   string
+	// Reasoning is the reasoning_effort sent to an OpenAI-compatible server:
+	// "" or "none" turns thinking off, "default" sends nothing, otherwise
+	// low | medium | high. Small local models can think for many minutes.
+	Reasoning string
+	// Timeout caps one model call; zero means DefaultTimeout.
+	Timeout time.Duration
 }
+
+// DefaultTimeout caps one model call when Settings.Timeout is zero.
+const DefaultTimeout = 15 * time.Minute
+
+// idleTimeout fails a streamed call that sends nothing for this long, which
+// covers prompt processing before the first token. A var for tests.
+var idleTimeout = 3 * time.Minute
+
+// maxTokens bounds every reply, thinking included, so a model that loops
+// cannot run until its context is full.
+const maxTokens = 16000
 
 // ErrDisabled means no provider is configured.
 var ErrDisabled = errors.New("llm review is not configured")
@@ -126,7 +144,7 @@ func New(s Settings) (Reviewer, error) {
 			opts = append(opts, option.WithBaseURL(s.BaseURL))
 		}
 		c := anthropic.NewClient(opts...)
-		return &anthropicReviewer{client: c, model: model, effort: effort}, nil
+		return &anthropicReviewer{client: c, model: model, effort: effort, timeout: timeoutOr(s.Timeout)}, nil
 	case "openai":
 		if s.BaseURL == "" {
 			return nil, errors.New("openai-compatible provider needs a base URL (e.g. http://localhost:11434/v1)")
@@ -134,9 +152,24 @@ func New(s Settings) (Reviewer, error) {
 		if s.Model == "" {
 			return nil, errors.New("openai-compatible provider needs a model name")
 		}
-		return &openAIReviewer{base: strings.TrimRight(s.BaseURL, "/"), model: s.Model, key: s.APIKey, http: &http.Client{Timeout: 10 * time.Minute}}, nil
+		reasoning := s.Reasoning
+		switch reasoning {
+		case "":
+			reasoning = "none"
+		case "default":
+			reasoning = ""
+		}
+		return &openAIReviewer{base: strings.TrimRight(s.BaseURL, "/"), model: s.Model, key: s.APIKey,
+			reasoning: reasoning, timeout: timeoutOr(s.Timeout), http: &http.Client{}}, nil
 	}
 	return nil, ErrDisabled
+}
+
+func timeoutOr(d time.Duration) time.Duration {
+	if d <= 0 {
+		return DefaultTimeout
+	}
+	return d
 }
 
 const systemPrompt = `You are an experienced Linux and Windows systems administrator reviewing pending patches for a homelab host before they are applied.
@@ -162,19 +195,20 @@ var schema = map[string]any{
 // ---- Anthropic ----
 
 type anthropicReviewer struct {
-	client anthropic.Client
-	model  string
-	effort string
+	client  anthropic.Client
+	model   string
+	effort  string
+	timeout time.Duration
 }
 
 func (a *anthropicReviewer) Name() string { return "anthropic/" + a.model }
 
 func (a *anthropicReviewer) Call(ctx context.Context, system, user string, schema map[string]any) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()
 	msg, err := a.client.Beta.Messages.New(ctx, anthropic.BetaMessageNewParams{
 		Model:     anthropic.Model(a.model),
-		MaxTokens: 16000,
+		MaxTokens: maxTokens,
 		System:    []anthropic.BetaTextBlockParam{{Text: system}},
 		Messages:  []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(user))},
 		Betas:     []anthropic.AnthropicBeta{anthropic.AnthropicBetaServerSideFallback2026_07_01},
@@ -206,11 +240,17 @@ func (a *anthropicReviewer) Call(ctx context.Context, system, user string, schem
 
 type openAIReviewer struct {
 	base, model, key string
+	reasoning        string // reasoning_effort to send; empty sends none
+	timeout          time.Duration
 	http             *http.Client
 }
 
 func (o *openAIReviewer) Name() string { return "openai/" + o.model }
 
+// Call streams the reply, so a model that is still writing (or thinking) is
+// not cut off by a fixed deadline, while one that stalls fails after
+// idleTimeout. A server that rejects an optional parameter with 400 is
+// retried without it.
 func (o *openAIReviewer) Call(ctx context.Context, system, user string, _ map[string]any) (string, error) {
 	body := map[string]any{
 		"model": o.model,
@@ -219,22 +259,49 @@ func (o *openAIReviewer) Call(ctx context.Context, system, user string, _ map[st
 			{"role": "user", "content": user},
 		},
 		"temperature":     0.2,
+		"max_tokens":      maxTokens,
+		"stream":          true,
 		"response_format": map[string]string{"type": "json_object"},
 	}
-	text, status, err := o.post(ctx, body)
-	if status == http.StatusBadRequest {
-		// Some local servers reject response_format; retry without it.
-		delete(body, "response_format")
-		text, _, err = o.post(ctx, body)
+	if o.reasoning != "" {
+		body["reasoning_effort"] = o.reasoning
 	}
-	return text, err
+	for {
+		text, status, msg, err := o.post(ctx, body)
+		if status != http.StatusBadRequest {
+			return text, err
+		}
+		// Drop the optional parameter the server names, or all of them.
+		_, hasR := body["reasoning_effort"]
+		_, hasF := body["response_format"]
+		switch {
+		case hasR && strings.Contains(msg, "reasoning"):
+			delete(body, "reasoning_effort")
+		case hasF && strings.Contains(msg, "response_format"):
+			delete(body, "response_format")
+		case hasR || hasF:
+			delete(body, "reasoning_effort")
+			delete(body, "response_format")
+		default:
+			return text, err
+		}
+	}
 }
 
-func (o *openAIReviewer) post(ctx context.Context, body map[string]any) (string, int, error) {
+// post sends one request. It returns the reply text, the HTTP status, and
+// on a non-200 status the response body.
+func (o *openAIReviewer) post(ctx context.Context, body map[string]any) (string, int, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, o.timeout)
+	defer cancel()
+	ctx, cancelIdle := context.WithCancelCause(ctx)
+	defer cancelIdle(nil)
+	idle := time.AfterFunc(idleTimeout, func() { cancelIdle(errIdle) })
+	defer idle.Stop()
+
 	b, _ := json.Marshal(body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.base+"/chat/completions", bytes.NewReader(b))
 	if err != nil {
-		return "", 0, err
+		return "", 0, "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if o.key != "" {
@@ -242,27 +309,106 @@ func (o *openAIReviewer) post(ctx context.Context, body map[string]any) (string,
 	}
 	resp, err := o.http.Do(req)
 	if err != nil {
-		return "", 0, fmt.Errorf("llm endpoint: %w", err)
+		return "", 0, "", o.callErr(ctx, err)
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode != http.StatusOK {
-		return "", resp.StatusCode, fmt.Errorf("llm endpoint: %d %s", resp.StatusCode, truncate(string(raw), 300))
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return "", resp.StatusCode, string(raw), fmt.Errorf("llm endpoint: %d %s", resp.StatusCode, truncate(string(raw), 300))
 	}
+	if !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		// The server ignored stream; read the whole reply.
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		if err != nil {
+			return "", resp.StatusCode, "", o.callErr(ctx, err)
+		}
+		text, err := parseCompletion(raw)
+		return text, resp.StatusCode, "", err
+	}
+
+	var text strings.Builder
+	finish := ""
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	for sc.Scan() {
+		idle.Reset(idleTimeout)
+		line, ok := strings.CutPrefix(sc.Text(), "data:")
+		if !ok {
+			continue
+		}
+		line = strings.TrimSpace(line)
+		if line == "[DONE]" {
+			break
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content string `json:"content"`
+				} `json:"delta"`
+				FinishReason *string `json:"finish_reason"`
+			} `json:"choices"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &chunk); err != nil {
+			return "", resp.StatusCode, "", fmt.Errorf("llm endpoint: bad stream chunk: %w", err)
+		}
+		if chunk.Error != nil {
+			return "", resp.StatusCode, "", fmt.Errorf("llm endpoint: %s", chunk.Error.Message)
+		}
+		for _, c := range chunk.Choices {
+			text.WriteString(c.Delta.Content)
+			if c.FinishReason != nil && *c.FinishReason != "" {
+				finish = *c.FinishReason
+			}
+		}
+		if text.Len() > 4<<20 {
+			return "", resp.StatusCode, "", errors.New("llm endpoint: reply too long")
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return "", resp.StatusCode, "", o.callErr(ctx, err)
+	}
+	if finish == "length" {
+		// Out of tokens: batch evaluation retries in smaller pieces.
+		return "", resp.StatusCode, "", &parseError{fmt.Sprintf("llm: reply hit the %d-token limit before finishing (thinking counts toward it)", maxTokens)}
+	}
+	return text.String(), resp.StatusCode, "", nil
+}
+
+var errIdle = errors.New("idle")
+
+// callErr names the timeout that ended a call.
+func (o *openAIReviewer) callErr(ctx context.Context, err error) error {
+	switch {
+	case errors.Is(context.Cause(ctx), errIdle):
+		return fmt.Errorf("llm endpoint: no output for %s", idleTimeout)
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return fmt.Errorf("llm endpoint: no complete reply within %s", o.timeout)
+	}
+	return fmt.Errorf("llm endpoint: %w", err)
+}
+
+func parseCompletion(raw []byte) (string, error) {
 	var out struct {
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", resp.StatusCode, fmt.Errorf("llm endpoint: bad response: %w", err)
+		return "", fmt.Errorf("llm endpoint: bad response: %w", err)
 	}
 	if len(out.Choices) == 0 {
-		return "", resp.StatusCode, errors.New("llm endpoint: no choices returned")
+		return "", errors.New("llm endpoint: no choices returned")
 	}
-	return out.Choices[0].Message.Content, resp.StatusCode, nil
+	if out.Choices[0].FinishReason == "length" {
+		return "", &parseError{fmt.Sprintf("llm: reply hit the %d-token limit before finishing (thinking counts toward it)", maxTokens)}
+	}
+	return out.Choices[0].Message.Content, nil
 }
 
 var thinkRe = regexp.MustCompile(`(?s)<think>.*?</think>`)

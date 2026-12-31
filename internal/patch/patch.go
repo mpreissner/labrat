@@ -834,6 +834,11 @@ func (r *Runner) LLMSettings(ctx context.Context) llm.Settings {
 		BaseURL:  r.Store.Setting(ctx, "llm_base_url"),
 		APIKey:   r.Store.Setting(ctx, "llm_api_key"),
 		Effort:   r.Store.Setting(ctx, "llm_effort"),
+		// OpenAI-compatible thinking; empty turns it off.
+		Reasoning: r.Store.Setting(ctx, "llm_reasoning"),
+	}
+	if m, err := strconv.Atoi(r.Store.Setting(ctx, "llm_timeout")); err == nil && m > 0 {
+		s.Timeout = time.Duration(m) * time.Minute
 	}
 	if s.APIKey == "" {
 		s.APIKey = r.LLMKeyEnv

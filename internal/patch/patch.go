@@ -563,26 +563,75 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 	}
 
 	// Health check.
+	r.settle(ctx, j.ID, t, base.FailedServices)
 	r.logf(ctx, j.ID, "health check: rescanning")
 	post, err := r.scan(ctx, j.ID, h, false)
 	if err != nil {
 		return degraded("updates applied but health check failed: %v%s", err, r.rollbackHint(ctx, j.ID))
 	}
-	was := map[string]bool{}
-	for _, s := range base.FailedServices {
-		was[s] = true
-	}
-	var newly []string
-	for _, s := range post.FailedServices {
-		if !was[s] {
-			newly = append(newly, s)
-		}
-	}
-	if len(newly) > 0 {
+	if newly := newlyFailed(base.FailedServices, post.FailedServices); len(newly) > 0 {
 		return degraded("services failing after patch: %s%s", strings.Join(newly, ", "), r.rollbackHint(ctx, j.ID))
 	}
 	r.logf(ctx, j.ID, "health check passed; %d updates still pending", len(post.Updates))
 	return nil
+}
+
+// How long settle waits for services to start, and how often it checks.
+// Windows starts automatic (delayed start) services about two minutes after
+// boot, and a loaded guest can take longer.
+var settleLinux, settleWindows, settlePoll = 2 * time.Minute, 5 * time.Minute, 15 * time.Second
+
+// settle waits until no service is failing that was not failing before the
+// patch, or until the grace period ends. Right after a reboot many services
+// have not started yet, so the health check would report them as failed.
+// settle only waits; the health check that follows decides.
+func (r *Runner) settle(ctx context.Context, jobID int64, t remote.Target, base []string) {
+	grace := settleLinux
+	if t.Windows {
+		grace = settleWindows
+	}
+	deadline := time.Now().Add(grace)
+	waited := false
+	for {
+		res, err := r.Remote.Run(ctx, t, collect.FailedScript(t.Windows))
+		if err != nil {
+			r.logf(ctx, jobID, "could not check services: %v", err)
+			return
+		}
+		newly := newlyFailed(base, collect.ParseFailed(res.Stdout))
+		if len(newly) == 0 {
+			if waited {
+				r.logf(ctx, jobID, "services settled")
+			}
+			return
+		}
+		if !time.Now().Before(deadline) {
+			r.logf(ctx, jobID, "services still not running after %s", grace)
+			return
+		}
+		r.logf(ctx, jobID, "waiting for services to start: %s", strings.Join(newly, ", "))
+		waited = true
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(settlePoll):
+		}
+	}
+}
+
+// newlyFailed returns the services in now that are not in before.
+func newlyFailed(before, now []string) []string {
+	was := map[string]bool{}
+	for _, s := range before {
+		was[s] = true
+	}
+	var newly []string
+	for _, s := range now {
+		if !was[s] {
+			newly = append(newly, s)
+		}
+	}
+	return newly
 }
 
 // recoverApply handles a guest agent that restarted while the upgrade ran,

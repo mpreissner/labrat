@@ -32,7 +32,9 @@ For each in-scope host it:
    - takes a pre-patch Proxmox snapshot;
    - runs the upgrade;
    - optionally reboots;
-   - runs a post-patch health scan that flags newly failed services;
+   - runs a post-patch health scan that flags newly failed services. It first waits up to 2 minutes
+     (5 on Windows) for services that are still starting. On Windows, services that stopped cleanly and
+     trigger-start services, which Windows stops when idle, don't count as failed;
    - lets you roll back to the snapshot in one click.
 5. **Checks Docker containers** on hosts where Docker runs: it lists the containers, flags images whose
    registry now has a newer build under the same tag, and reports the CVEs in each image (see

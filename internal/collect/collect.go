@@ -18,6 +18,9 @@ var scanSH string
 //go:embed scripts/apply.sh
 var applySH string
 
+//go:embed scripts/wait.sh
+var waitSH string
+
 //go:embed scripts/scan.ps1
 var scanPS1 string
 
@@ -43,6 +46,10 @@ func ApplyScript(windows bool) string {
 	}
 	return applySH
 }
+
+// WaitScript waits up to ten minutes for a running package manager to exit,
+// and exits non-zero if one is still running.
+func WaitScript() string { return waitSH }
 
 type Package struct {
 	Name    string

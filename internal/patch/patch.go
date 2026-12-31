@@ -497,6 +497,9 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 	r.logf(ctx, j.ID, "applying updates")
 	actx, cancel := context.WithTimeout(ctx, 2*time.Hour)
 	res, err := r.Remote.Run(actx, t, collect.ApplyScript(t.Windows))
+	if errors.Is(err, pve.ErrExecLost) {
+		res, err = r.recoverApply(actx, j.ID, t)
+	}
 	cancel()
 	if err != nil {
 		return fmt.Errorf("apply: %w", err)
@@ -548,6 +551,48 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 	r.logf(ctx, j.ID, "health check passed; %d updates still pending", len(post.Updates))
 	return nil
 }
+
+// recoverApply handles a guest agent that restarted while the upgrade ran,
+// usually because the upgrade included qemu-guest-agent. The upgrade itself
+// may still be running or may have finished, but its outcome is lost. Wait
+// for the package manager to exit, then run the upgrade again: it finishes
+// whatever is left (or does nothing) and reports a real exit status.
+func (r *Runner) recoverApply(ctx context.Context, jobID int64, t remote.Target) (*remote.Result, error) {
+	r.logf(ctx, jobID, "the guest agent restarted during the upgrade (it probably upgraded itself); its output is lost")
+	if t.Windows {
+		return nil, errors.New("guest agent restarted during the upgrade; check the host and rescan")
+	}
+	r.logf(ctx, jobID, "waiting for the package manager to finish")
+	res, err := r.runWhenAgentUp(ctx, t, collect.WaitScript())
+	if err != nil {
+		return nil, fmt.Errorf("waiting for the package manager: %w", err)
+	}
+	if res.Exit != 0 {
+		return nil, fmt.Errorf("package manager still running after the guest agent restarted: %s", strings.TrimSpace(res.Stderr))
+	}
+	r.logf(ctx, jobID, "re-running the upgrade to finish and verify it")
+	return r.runWhenAgentUp(ctx, t, collect.ApplyScript(false))
+}
+
+// runWhenAgentUp runs a script, retrying for a few minutes while the guest
+// agent is not answering.
+func (r *Runner) runWhenAgentUp(ctx context.Context, t remote.Target, script string) (*remote.Result, error) {
+	deadline := time.Now().Add(agentWait)
+	for {
+		res, err := r.Remote.Run(ctx, t, script)
+		if err == nil || !pve.AgentUnavailable(err) || time.Now().After(deadline) {
+			return res, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(agentRetry):
+		}
+	}
+}
+
+// How long runWhenAgentUp waits for the guest agent, and how often it tries.
+var agentWait, agentRetry = 3 * time.Minute, 5 * time.Second
 
 func (r *Runner) rollbackHint(ctx context.Context, jobID int64) string {
 	j, err := r.Store.Job(ctx, jobID)

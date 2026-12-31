@@ -150,7 +150,9 @@ token and the password.
 - **Apply** works like this:
   1. Takes a `labrat-YYYYMMDDHHMMSS` snapshot and keeps the newest *N* labrat snapshots (other
      snapshots are never touched).
-  2. Upgrades the packages.
+  2. Upgrades the packages. If the upgrade restarts the QEMU guest agent (for example when it
+     includes `qemu-guest-agent` itself), labrat loses the command's output. It waits for the
+     package manager to finish, then runs the upgrade again to complete and verify it.
   3. Reboots according to the chosen policy (never, if required, or always).
   4. Rescans. If services that were healthy before have failed, the job ends **degraded** with a
      rollback hint.

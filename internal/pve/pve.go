@@ -197,6 +197,28 @@ type ExecStatus struct {
 	Signal       int    `json:"signal"`
 }
 
+// ErrExecLost means the guest agent no longer knows a command it started,
+// almost always because the agent restarted (for example when the package
+// upgrade it was running upgraded qemu-guest-agent itself). The command may
+// still be running or may have finished; its output and exit status are lost.
+var ErrExecLost = errors.New("guest agent lost track of the command (the agent restarted)")
+
+// agentOutage is how long AgentExec keeps polling through errors that mean
+// the agent is briefly unreachable, such as while it restarts.
+var agentOutage = 3 * time.Minute
+
+// AgentUnavailable reports whether err means the guest agent cannot answer
+// right now (it is not running, or is restarting), as opposed to a real
+// failure of the request.
+func AgentUnavailable(err error) bool {
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Status != http.StatusInternalServerError {
+		return false
+	}
+	b := strings.ToLower(ae.Body)
+	return strings.Contains(b, "not running") || strings.Contains(b, "got timeout") || strings.Contains(b, "unable to connect")
+}
+
 // AgentExec runs a command through the QEMU guest agent and waits for it.
 func (c *Client) AgentExec(ctx context.Context, node string, vmid int, argv []string, stdin string) (*ExecStatus, error) {
 	body := map[string]any{"command": argv}
@@ -211,6 +233,7 @@ func (c *Client) AgentExec(ctx context.Context, node string, vmid int, argv []st
 		return nil, err
 	}
 	delay := 500 * time.Millisecond
+	var downSince time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -219,8 +242,21 @@ func (c *Client) AgentExec(ctx context.Context, node string, vmid int, argv []st
 		}
 		var st ExecStatus
 		if err := c.do(ctx, http.MethodGet, fmt.Sprintf("%s/agent/exec-status?pid=%d", p, started.PID), nil, &st); err != nil {
+			var ae *APIError
+			switch {
+			case errors.As(err, &ae) && strings.Contains(ae.Body, "does not exist"):
+				return nil, fmt.Errorf("%w: %v", ErrExecLost, err)
+			case AgentUnavailable(err):
+				if downSince.IsZero() {
+					downSince = time.Now()
+				}
+				if time.Since(downSince) < agentOutage {
+					continue
+				}
+			}
 			return nil, err
 		}
+		downSince = time.Time{}
 		if st.Exited == 1 {
 			return &st, nil
 		}

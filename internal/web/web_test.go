@@ -1,0 +1,203 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mpreissner/labrat/internal/llm"
+	"github.com/mpreissner/labrat/internal/patch"
+	"github.com/mpreissner/labrat/internal/remote"
+	"github.com/mpreissner/labrat/internal/store"
+	"github.com/mpreissner/labrat/internal/vuln"
+)
+
+func newTestServer(t *testing.T) (*httptest.Server, *store.Store, *http.Client) {
+	t.Helper()
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	rr, err := remote.NewRunner(nil, "root", filepath.Join(dir, "id"), "", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rn := patch.New(st, nil, rr, vuln.New(st))
+	srv, err := New(st, rn, nil, rr, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	ctx := context.Background()
+	if err := SetAdminPassword(ctx, st, "correct horse"); err != nil {
+		t.Fatal(err)
+	}
+	seed(t, st)
+
+	jar := &cookieJar{}
+	c := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return ts, st, c
+}
+
+func seed(t *testing.T, st *store.Store) {
+	ctx := context.Background()
+	if err := st.SyncHosts(ctx, []store.Host{
+		{ID: "qemu/101", Kind: "qemu", Node: "pve1", VMID: 101, Name: "web01", Status: "running", Tags: "prod"},
+		{ID: "lxc/200", Kind: "lxc", Node: "pve1", VMID: 200, Name: "appliance", Status: "running", Tags: "labrat-ignore"},
+		{ID: "node/pve1", Kind: "node", Node: "pve1", Name: "pve1", Status: "online"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	id, err := st.StartScan(ctx, "qemu/101")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutVuln(ctx, &store.Vuln{ID: "DSA-1-1", CVEs: []string{"CVE-2026-0001"}, Summary: "openssl <bug>", CVSSScore: 9.8, Severity: "critical", URL: "https://example.invalid/x"}); err != nil {
+		t.Fatal(err)
+	}
+	sc := store.Scan{ID: id, HostID: "qemu/101", Status: "ok", Platform: "debian", OSName: "Debian 13", Ecosystem: "Debian:13",
+		PackageCount: 400, RebootRequired: true, FailedServices: []string{"foo.service"}, InUse: []string{"openssl"},
+		RiskScore: 61, RiskBand: "high", VulnFixable: 1, VulnKEV: 1, MaxCVSS: 9.8, Warnings: []string{"osv slow"}}
+	err = st.FinishScan(ctx, &store.ScanResult{Scan: sc,
+		Updates: []store.Update{{Name: "openssl", Installed: "3.0.1", Candidate: "3.0.2", Action: "upgrade", Jump: "patch",
+			Critical: true, InUse: true, RiskScore: 40, RiskReasons: []string{"library in use", "fixes 1 known vulnerabilities"}}},
+		Vulns: []store.UpdateVuln{{Package: "openssl", VulnID: "DSA-1-1", Status: "fixed"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(llm.Review{Risk: "medium", Summary: "ok", Concerns: []string{"c"}, Recommendations: []string{"r"}, Model: "m", CreatedAt: time.Now().Unix()})
+	_ = st.SetLLMReview(ctx, id, string(b))
+	jid, _ := st.CreateJob(ctx, "qemu/101", "apply", patch.Options{Reboot: "never"})
+	_ = st.StartJob(ctx, jid)
+	st.Log(ctx, jid, "hello <world>")
+	_ = st.FinishJob(ctx, jid, "degraded", "new failed services")
+}
+
+type cookieJar struct{ c []*http.Cookie }
+
+func (j *cookieJar) SetCookies(_ *url.URL, cs []*http.Cookie) { j.c = append(j.c, cs...) }
+func (j *cookieJar) Cookies(*url.URL) []*http.Cookie          { return j.c }
+
+func post(t *testing.T, c *http.Client, ts *httptest.Server, path string, form url.Values, origin string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	return resp
+}
+
+func get(t *testing.T, c *http.Client, url string) (int, string) {
+	t.Helper()
+	resp, err := c.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func TestAuthAndPages(t *testing.T) {
+	ts, _, c := newTestServer(t)
+
+	if code, _ := get(t, c, ts.URL+"/"); code != http.StatusSeeOther {
+		t.Fatalf("unauthenticated / = %d, want 303", code)
+	}
+	if r := post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, "https://evil.example"); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin login = %d, want 403", r.StatusCode)
+	}
+	if r := post(t, c, ts, "/login", url.Values{"password": {"wrong"}}, ts.URL); r.StatusCode == http.StatusSeeOther {
+		t.Fatal("wrong password accepted")
+	}
+	if r := post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL); r.StatusCode != http.StatusSeeOther {
+		t.Fatalf("login = %d, want 303", r.StatusCode)
+	}
+
+	pages := map[string][]string{
+		"/":                   {"web01", "pve1", "appliance"},
+		"/hosts/qemu/101":     {"openssl", "CVE-2026-0001", "openssl &lt;bug&gt;", "foo.service", "Debian 13"},
+		"/hosts/node/pve1":    {"pve1"},
+		"/hosts/lxc/200":      {"appliance"},
+		"/jobs":               {"web01"},
+		"/jobs/1":             {"hello &lt;world&gt;", "degraded"},
+		"/jobs/1/log":         {"hello"},
+		"/settings":           {"ssh-ed25519"},
+		"/fragments/active":   nil,
+		"/static/app.css":     nil,
+		"/static/htmx.min.js": nil,
+	}
+	for p, want := range pages {
+		code, body := get(t, c, ts.URL+p)
+		if code != http.StatusOK {
+			t.Errorf("GET %s = %d: %.300s", p, code, body)
+			continue
+		}
+		for _, w := range want {
+			if !strings.Contains(body, w) {
+				t.Errorf("GET %s: missing %q", p, w)
+			}
+		}
+	}
+	if code, _ := get(t, c, ts.URL+"/hosts/qemu/999"); code != http.StatusNotFound {
+		t.Errorf("missing host = %d, want 404", code)
+	}
+	if r := post(t, c, ts, "/hosts/qemu/101/exclude", nil, "https://evil.example"); r.StatusCode != http.StatusForbidden {
+		t.Errorf("cross-origin action = %d, want 403", r.StatusCode)
+	}
+	if r := post(t, c, ts, "/hosts/qemu/101/exclude", nil, ts.URL); r.StatusCode != http.StatusSeeOther {
+		t.Errorf("exclude = %d, want 303", r.StatusCode)
+	}
+	if r := post(t, c, ts, "/hosts/node/pve1/apply", url.Values{"confirm_name": {"nope"}}, ts.URL); r.StatusCode != http.StatusSeeOther || !strings.Contains(r.Header.Get("Location"), "err=") {
+		t.Errorf("node apply without confirmation should be refused, got %d %s", r.StatusCode, r.Header.Get("Location"))
+	}
+}
+
+func TestAPIToken(t *testing.T) {
+	ts, st, c := newTestServer(t)
+	if code, _ := get(t, c, ts.URL+"/api/v1/hosts"); code != http.StatusUnauthorized {
+		t.Fatalf("no token = %d, want 401", code)
+	}
+	tok := "lr_" + RandomToken(16)
+	if err := st.SetSetting(context.Background(), "api_token_hash", hashToken(tok)); err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/hosts", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var hosts []map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&hosts); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("api hosts: %d %v", resp.StatusCode, err)
+	}
+	if len(hosts) != 3 {
+		t.Fatalf("got %d hosts, want 3", len(hosts))
+	}
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/hosts/qemu/101", nil)
+	req.Header.Set("Authorization", "Bearer wrong")
+	resp2, _ := http.DefaultClient.Do(req)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("bad token = %d", resp2.StatusCode)
+	}
+}

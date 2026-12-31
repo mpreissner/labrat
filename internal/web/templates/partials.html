@@ -1,0 +1,11 @@
+{{define "status"}}<span class="badge st-{{.}}">{{.}}</span>{{end}}
+{{define "band"}}<span class="badge b-{{band .}}">{{.}}</span>{{end}}
+{{define "jobrow"}}<tr>
+  <td data-l="Job"><a href="/jobs/{{.ID}}">#{{.ID}}</a></td>
+  <td data-l="Host"><a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a></td>
+  <td data-l="Kind">{{.Kind}}</td>
+  <td data-l="Status">{{template "status" .Status}}</td>
+  <td data-l="Created">{{ago .CreatedAt}}</td>
+  <td data-l="Took">{{dur .StartedAt .FinishedAt}}</td>
+  <td data-l="Detail" class="wrap">{{with .Snapshot}}<code>{{.}}</code> {{end}}{{.Error}}</td>
+</tr>{{end}}

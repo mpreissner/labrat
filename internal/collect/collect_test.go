@@ -1,0 +1,215 @@
+package collect
+
+import (
+	"strings"
+	"testing"
+)
+
+const debianOut = `@@SECTION os
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+ID=debian
+@@SECTION family
+apt
+@@SECTION kernel
+6.1.0-18-amd64
+@@SECTION installed
+libssl3	3.0.11-1~deb12u1	openssl	amd64
+openssl	3.0.11-1~deb12u1		amd64
+libc6	2.36-9+deb12u3	glibc	amd64
+libpython3.11	3.11.2-6	python3.11 (3.11.2-6)	amd64
+@@SECTION updates
+Inst libssl3 [3.0.11-1~deb12u1] (3.0.11-1~deb12u2 Debian-Security:12/stable-security [amd64])
+Inst openssl [3.0.11-1~deb12u1] (3.0.11-1~deb12u2 Debian-Security:12/stable-security [amd64])
+Inst linux-image-6.1.0-20-amd64 (6.1.85-1 Debian:12.5/stable [amd64])
+Remv oldpkg [1.0-1]
+@@SECTION reboot
+yes
+@@SECTION failed
+nginx.service
+@@SECTION inuse
+libc6
+libssl3
+@@SECTION services
+ssh.service
+nginx.service
+@@SECTION end
+`
+
+func TestParseDebian(t *testing.T) {
+	r := Parse(debianOut)
+	if r.Family != "apt" || r.OSID() != "debian" || !r.Complete {
+		t.Fatalf("family/os: %+v", r)
+	}
+	if r.Ecosystem() != "Debian:12" {
+		t.Errorf("eco %q", r.Ecosystem())
+	}
+	if len(r.Packages) != 4 || r.Packages[1].Source != "openssl" || r.Packages[3].Source != "python3.11" {
+		t.Errorf("packages %+v", r.Packages)
+	}
+	if len(r.Updates) != 4 {
+		t.Fatalf("updates %+v", r.Updates)
+	}
+	u := r.Updates[0]
+	if u.Name != "libssl3" || u.Installed != "3.0.11-1~deb12u1" || u.Candidate != "3.0.11-1~deb12u2" || u.Arch != "amd64" || !u.Security || u.Source != "openssl" {
+		t.Errorf("libssl3 %+v", u)
+	}
+	if k := r.Updates[2]; k.Action != "install" || k.Installed != "" || k.Security {
+		t.Errorf("kernel %+v", k)
+	}
+	if rm := r.Updates[3]; rm.Action != "remove" || rm.Installed != "1.0-1" {
+		t.Errorf("remove %+v", rm)
+	}
+	if !r.RebootRequired || len(r.FailedServices) != 1 || !r.InUse["libssl3"] || len(r.Services) != 2 {
+		t.Errorf("misc %+v", r)
+	}
+}
+
+const alpineOut = `@@SECTION os
+NAME="Alpine Linux"
+ID=alpine
+VERSION_ID=3.20.3
+PRETTY_NAME="Alpine Linux v3.20"
+@@SECTION family
+apk
+@@SECTION installed
+P:libcrypto3
+V:3.3.2-r0
+A:x86_64
+o:openssl
+
+P:busybox
+V:1.36.1-r29
+A:x86_64
+o:busybox
+
+@@SECTION updates
+(1/3) Upgrading libcrypto3 (3.3.2-r0 -> 3.3.2-r1)
+(2/3) Upgrading busybox (1.36.1-r29 -> 1.36.1-r30)
+(3/3) Installing newdep (1.0-r0)
+OK: 10 MiB in 20 packages
+@@SECTION inuse
+busybox-1.36.1-r29
+libcrypto3-3.3.2-r0
+@@SECTION end
+`
+
+func TestParseAlpine(t *testing.T) {
+	r := Parse(alpineOut)
+	if r.Ecosystem() != "Alpine:v3.20" {
+		t.Errorf("eco %q", r.Ecosystem())
+	}
+	if len(r.Packages) != 2 || r.Packages[0].Source != "openssl" {
+		t.Errorf("pkgs %+v", r.Packages)
+	}
+	if len(r.Updates) != 3 || r.Updates[0].Installed != "3.3.2-r0" || r.Updates[0].Candidate != "3.3.2-r1" || r.Updates[0].Source != "openssl" {
+		t.Errorf("updates %+v", r.Updates)
+	}
+	if r.Updates[2].Action != "install" || r.Updates[2].Candidate != "1.0-r0" {
+		t.Errorf("install %+v", r.Updates[2])
+	}
+	if !r.InUse["busybox"] || !r.InUse["libcrypto3"] {
+		t.Errorf("inuse %v", r.InUse)
+	}
+}
+
+const rockyOut = `@@SECTION os
+NAME="Rocky Linux"
+VERSION_ID="9.4"
+ID="rocky"
+ID_LIKE="rhel centos fedora"
+@@SECTION family
+dnf
+@@SECTION installed
+openssl	1:3.0.7-27.el9	openssl-3.0.7-27.el9.src.rpm	x86_64
+kernel-core	(none):5.14.0-427.13.1.el9_4	kernel-5.14.0-427.13.1.el9_4.src.rpm	x86_64
+gpg-pubkey	(none):350d275d-6279464b	(none)	(none)
+@@SECTION updates
+
+openssl.x86_64                       1:3.0.7-28.el9_4                 baseos
+kernel-core.x86_64                   5.14.0-427.16.1.el9_4            baseos
+python3-a-very-long-package-name-that-wraps.noarch
+                                     1.2.3-1.el9                      appstream
+Obsoleting Packages
+foo.x86_64   1-1   baseos
+@@SECTION advisories
+RLSA-2024:3501 Important/Sec. CVE-2024-1234 openssl-1:3.0.7-28.el9_4.x86_64
+RLSA-2024:3502 Moderate/Sec.  CVE-2024-5678 kernel-core-5.14.0-427.16.1.el9_4.x86_64
+RLSA-2024:3502 Moderate/Sec.  CVE-2024-9999 kernel-core-5.14.0-427.16.1.el9_4.x86_64
+@@SECTION end
+`
+
+func TestParseRocky(t *testing.T) {
+	r := Parse(rockyOut)
+	if r.Ecosystem() != "Rocky Linux:9" {
+		t.Errorf("eco %q", r.Ecosystem())
+	}
+	if len(r.Packages) != 2 || r.Packages[0].Version != "1:3.0.7-27.el9" || r.Packages[1].Version != "5.14.0-427.13.1.el9_4" || r.Packages[1].Source != "kernel" {
+		t.Errorf("pkgs %+v", r.Packages)
+	}
+	if len(r.Updates) != 3 {
+		t.Fatalf("updates %+v", r.Updates)
+	}
+	o := r.Updates[0]
+	if o.Name != "openssl" || o.Installed != "1:3.0.7-27.el9" || o.Candidate != "1:3.0.7-28.el9_4" || o.Advisory != "RLSA-2024:3501" || o.Severity != "important" || len(o.CVEs) != 1 {
+		t.Errorf("openssl %+v", o)
+	}
+	if k := r.Updates[1]; len(k.CVEs) != 2 || k.Severity != "moderate" {
+		t.Errorf("kernel %+v", k)
+	}
+	if w := r.Updates[2]; w.Name != "python3-a-very-long-package-name-that-wraps" || w.Candidate != "1.2.3-1.el9" {
+		t.Errorf("wrapped %+v", w)
+	}
+}
+
+func TestParseWindows(t *testing.T) {
+	out := "@@SECTION os\r\nID=windows\r\nNAME=\"Microsoft Windows Server 2022\"\r\nVERSION_ID=10.0.20348\r\n@@SECTION family\r\nwindows\r\n@@SECTION wu\r\n" +
+		"abc-123\tKB5034439\t2024-01 Cumulative Update for Windows Server\tCritical\tSecurity Updates\tCVE-2024-0001,CVE-2024-0002\t1\r\n" +
+		"def-456\tKB2267602\tSecurity Intelligence Update for Microsoft Defender\t\tDefinition Updates\t\t0\r\n@@SECTION end\r\n"
+	r := Parse(out)
+	if r.Family != "windows" || len(r.Updates) != 2 {
+		t.Fatalf("%+v", r)
+	}
+	u := r.Updates[0]
+	if u.KB != "KB5034439" || u.Severity != "critical" || len(u.CVEs) != 2 || !u.Reboot || !u.Security {
+		t.Errorf("%+v", u)
+	}
+	if r.Updates[1].Reboot || r.Updates[1].Security {
+		t.Errorf("%+v", r.Updates[1])
+	}
+	if r.Ecosystem() != "" {
+		t.Error("windows has no OSV ecosystem")
+	}
+}
+
+func TestEcosystem(t *testing.T) {
+	cases := map[[2]string]string{
+		{"ubuntu", "22.04"}:  "Ubuntu:22.04:LTS",
+		{"ubuntu", "23.10"}:  "Ubuntu:23.10",
+		{"almalinux", "9.3"}: "AlmaLinux:9",
+		{"rhel", "9.3"}:      "",
+		{"debian", ""}:       "",
+	}
+	for in, want := range cases {
+		if got := Ecosystem(in[0], in[1]); got != want {
+			t.Errorf("%v: %q want %q", in, got, want)
+		}
+	}
+}
+
+func TestPVEName(t *testing.T) {
+	r := Parse("@@SECTION os\nID=debian\nPRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"\n@@SECTION family\napt\n@@SECTION pveversion\npve-manager/8.2.4/faa83925c9641325 (running kernel: 6.8.8-2-pve)\n@@SECTION end\n")
+	if r.Platform() != "proxmox" || !strings.HasPrefix(r.OSName(), "Proxmox VE 8.2.4") {
+		t.Errorf("%s %s", r.Platform(), r.OSName())
+	}
+}
+
+func TestScanScriptRefresh(t *testing.T) {
+	if !strings.HasPrefix(ScanScript(false, true), "LABRAT_REFRESH=1\n") || !strings.HasPrefix(ScanScript(false, false), "LABRAT_REFRESH=0\n") {
+		t.Error("refresh prefix")
+	}
+	if !strings.Contains(ScanScript(true, true), "Microsoft.Update.Session") {
+		t.Error("windows script")
+	}
+}

@@ -1,0 +1,141 @@
+{{define "content"}}
+{{$h := .D.Host}}{{$s := $h.Scan}}
+<p class="crumbs"><a href="/">Hosts</a> / {{$h.ID}}</p>
+<div class="titlebar">
+  <h1>{{$h.Name}}</h1>
+  <div class="actions">
+    {{if .LLM}}{{if $s}}<form method="post" action="/hosts/{{$h.ID}}/review" class="inline"><button {{if .Busy}}disabled{{end}}>LLM review</button></form>{{end}}{{end}}
+    <form method="post" action="/hosts/{{$h.ID}}/scan" class="inline">
+      <label class="check"><input type="checkbox" name="refresh" value="1" checked> refresh metadata</label>
+      <button class="primary" {{if or .Busy (not $h.InScope)}}disabled{{end}}>Scan</button>
+    </form>
+  </div>
+</div>
+{{if .Busy}}<div class="flash">Job <a href="/jobs/{{.ActiveJob.ID}}">#{{.ActiveJob.ID}} {{.ActiveJob.Kind}}</a> is {{.ActiveJob.Status}}.</div>{{end}}
+
+<dl class="facts">
+  <div><dt>Kind</dt><dd>{{$h.Kind}}{{if $h.VMID}} {{$h.VMID}}{{end}}</dd></div>
+  <div><dt>Node</dt><dd>{{$h.Node}}</dd></div>
+  <div><dt>State</dt><dd>{{$h.Status}}</dd></div>
+  <div><dt>OS</dt><dd>{{or $h.OSName $h.Platform "unknown"}}</dd></div>
+  <div><dt>Tags</dt><dd>{{or (join $h.TagList ", ") "—"}}</dd></div>
+  <div><dt>Scope</dt><dd>{{if $h.InScope}}in scope{{else if not $h.Present}}gone from Proxmox{{else if $h.Excluded}}excluded{{else}}tagged labrat-ignore{{end}}</dd></div>
+  {{with $s}}
+  <div><dt>Packages</dt><dd>{{.PackageCount}}</dd></div>
+  <div><dt>Patch risk</dt><dd>{{template "band" .RiskBand}} {{.RiskScore}}/100</dd></div>
+  <div><dt>Reboot pending</dt><dd>{{if .RebootRequired}}yes{{else}}no{{end}}</dd></div>
+  <div><dt>Scanned</dt><dd>{{ts .FinishedAt}}</dd></div>
+  {{end}}
+</dl>
+
+{{with .D.LastError}}<div class="flash err">Last scan failed {{ago .FinishedAt}}: {{.Error}}</div>{{end}}
+{{with $s}}
+  {{if eq .Status "unsupported"}}<div class="flash warn">{{.Error}} Exclude this host to hide it from the dashboard.</div>{{end}}
+  {{with .FailedServices}}<div class="flash warn">Failed services before patching: {{join . ", "}}</div>{{end}}
+  {{range .Warnings}}<div class="flash warn">{{.}}</div>{{end}}
+{{end}}
+
+{{with .D.Review}}
+<section class="card review">
+  <h2>LLM review {{template "band" .Risk}} <span class="muted small">{{.Model}} · {{ago .CreatedAt}} · advisory only</span></h2>
+  <p>{{.Summary}}</p>
+  {{with .Concerns}}<h3>Concerns</h3><ul>{{range .}}<li>{{.}}</li>{{end}}</ul>{{end}}
+  {{with .Recommendations}}<h3>Recommendations</h3><ul>{{range .}}<li>{{.}}</li>{{end}}</ul>{{end}}
+</section>
+{{end}}
+
+{{if and $s $h.InScope (eq $s.Status "ok")}}
+<section class="card">
+  <h2>Apply updates</h2>
+  <form method="post" action="/hosts/{{$h.ID}}/apply" class="stack" data-confirm="Apply all pending updates to {{$h.Name}}?">
+    {{if eq $h.Kind "node"}}
+      <p class="warnline">Proxmox nodes cannot be snapshotted and are never rebooted by labrat. Migrate or stop guests first if a kernel or QEMU update is pending.</p>
+      <label>Type the node name <code>{{$h.Name}}</code> to confirm<input name="confirm_name" autocomplete="off" required></label>
+      <input type="hidden" name="reboot" value="never">
+    {{else}}
+      <p>labrat takes snapshot <code>labrat-&lt;timestamp&gt;</code> first, applies all updates, then checks services against the pre-patch baseline.</p>
+      <label>Reboot
+        <select name="reboot">
+          <option value="if-required" selected>if the update requires it</option>
+          <option value="never">never</option>
+          <option value="always">always</option>
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" name="no_snapshot" value="1"> skip the snapshot</label>
+      <label class="check"><input type="checkbox" name="ack_no_snapshot" value="1"> I accept that skipping the snapshot means no rollback</label>
+    {{end}}
+    <button class="danger" {{if .Busy}}disabled{{end}}>Apply {{len .D.Updates}} updates</button>
+  </form>
+</section>
+{{end}}
+
+{{if ne $h.Kind "node"}}
+<section class="card">
+  <h2>Snapshots</h2>
+  {{with .SnapErr}}<p class="muted">Could not list snapshots: {{.}}</p>{{end}}
+  {{if .Snapshots}}
+  <form method="post" action="/hosts/{{$h.ID}}/rollback" class="stack" data-confirm="Roll {{$h.Name}} back? Everything since the snapshot is lost.">
+    <label>Roll back to
+      <select name="snapshot">{{range .Snapshots}}<option value="{{.Name}}">{{.Name}} ({{ts .SnapTime}})</option>{{end}}</select>
+    </label>
+    <button class="danger" {{if .Busy}}disabled{{end}}>Roll back</button>
+  </form>
+  {{else if not .SnapErr}}<p class="muted">No labrat snapshots.</p>{{end}}
+</section>
+{{end}}
+
+{{if .D.Updates}}
+<h2>Pending updates ({{len .D.Updates}})</h2>
+<table class="grid">
+<thead><tr><th>Package</th><th>Version</th><th>Risk</th><th>Why</th><th>Vulns fixed</th></tr></thead>
+<tbody>
+{{range .D.Updates}}<tr>
+  <td data-l="Package"><b>{{.Name}}</b>{{if .Title}}<div class="muted small">{{.Title}}</div>{{end}}{{if .KB}} <span class="muted">{{.KB}}</span>{{end}}{{if and .Source (ne .Source .Name)}} <span class="muted small">src {{.Source}}</span>{{end}}{{if ne .Action "upgrade"}} <span class="badge">{{.Action}}</span>{{end}}</td>
+  <td data-l="Version" class="wrap"><span class="muted">{{or .Installed "—"}}</span> → {{or .Candidate "—"}}{{with .Jump}} <span class="badge">{{.}}</span>{{end}}</td>
+  <td data-l="Risk"><span class="badge b-{{if ge .RiskScore 55}}high{{else if ge .RiskScore 25}}medium{{else}}low{{end}}">{{.RiskScore}}</span></td>
+  <td data-l="Why" class="wrap small">{{join .RiskReasons "; "}}{{with .Advisory}}<div class="muted">{{.}}</div>{{end}}</td>
+  <td data-l="Vulns fixed" class="wrap small">{{range $i, $v := .Fixed}}{{if lt $i 6}}{{$v}} {{end}}{{end}}{{if gt (len .Fixed) 6}}+{{len .Fixed}} total{{end}}{{with .Open}}<div class="muted">{{len .}} still open after update</div>{{end}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{else if $s}}{{if eq $s.Status "ok"}}<p class="muted">Up to date.</p>{{end}}{{end}}
+
+{{if .D.Vulns}}
+<h2>Vulnerabilities ({{len .D.Vulns}})</h2>
+<table class="grid">
+<thead><tr><th>ID</th><th>Score</th><th>KEV</th><th>EPSS</th><th>Packages</th><th>Status</th><th>Summary</th></tr></thead>
+<tbody>
+{{range .D.Vulns}}<tr>
+  <td data-l="ID"><a href="{{.URL}}" rel="noopener noreferrer" target="_blank">{{.ID}}</a>{{if .CVEs}}<div class="muted small">{{join .CVEs " "}}</div>{{end}}</td>
+  <td data-l="Score">{{if .CVSSScore}}<span class="badge sev-{{sev .CVSSScore}}">{{f1 .CVSSScore}}</span>{{else}}{{or .Severity "—"}}{{end}}</td>
+  <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">KEV</span>{{end}}</td>
+  <td data-l="EPSS">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
+  <td data-l="Packages" class="wrap small">{{join .Packages ", "}}</td>
+  <td data-l="Status">{{if eq .Status "fixed"}}<span class="badge st-ok">fixed by update</span>{{else}}<span class="badge st-degraded">open</span>{{end}}</td>
+  <td data-l="Summary" class="wrap small">{{.Summary}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{end}}
+
+{{if .D.Jobs}}
+<h2>Recent jobs</h2>
+<table class="grid">
+<thead><tr><th>Job</th><th>Host</th><th>Kind</th><th>Status</th><th>Created</th><th>Took</th><th>Detail</th></tr></thead>
+<tbody>{{range .D.Jobs}}{{template "jobrow" .}}{{end}}</tbody>
+</table>
+{{end}}
+
+<section class="card">
+  <h2>Scope</h2>
+  {{if $h.Excluded}}
+  <form method="post" action="/hosts/{{$h.ID}}/include" class="inline"><button>Include in scope</button></form>
+  {{else}}
+  <form method="post" action="/hosts/{{$h.ID}}/exclude" class="inline"><button>Exclude (virtual appliance, unmanaged)</button></form>
+  {{end}}
+  {{if not $h.Present}}
+  <form method="post" action="/hosts/{{$h.ID}}/forget" class="inline" data-confirm="Remove {{$h.Name}} and its history?"><button class="danger">Remove from labrat</button></form>
+  {{end}}
+  <p class="muted small">You can also tag the guest <code>labrat-ignore</code> in Proxmox.</p>
+</section>
+{{end}}

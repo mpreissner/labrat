@@ -1,0 +1,9 @@
+{{define "content"}}
+<h1>Jobs</h1>
+{{if .Jobs}}
+<table class="grid">
+<thead><tr><th>Job</th><th>Host</th><th>Kind</th><th>Status</th><th>Created</th><th>Took</th><th>Detail</th></tr></thead>
+<tbody>{{range .Jobs}}{{template "jobrow" .}}{{end}}</tbody>
+</table>
+{{else}}<p class="muted">No jobs yet.</p>{{end}}
+{{end}}

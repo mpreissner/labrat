@@ -1,0 +1,830 @@
+// Package patch runs labrat's background jobs: inventory sync, scans, patch
+// application with snapshots, rollback and LLM review.
+package patch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mpreissner/labrat/internal/collect"
+	"github.com/mpreissner/labrat/internal/llm"
+	"github.com/mpreissner/labrat/internal/pve"
+	"github.com/mpreissner/labrat/internal/remote"
+	"github.com/mpreissner/labrat/internal/risk"
+	"github.com/mpreissner/labrat/internal/store"
+	"github.com/mpreissner/labrat/internal/vuln"
+)
+
+// Job kinds.
+const (
+	KindScan     = "scan"
+	KindApply    = "apply"
+	KindRollback = "rollback"
+	KindReview   = "review"
+)
+
+// Reboot policies for apply jobs.
+const (
+	RebootNever      = "never"
+	RebootIfRequired = "if-required"
+	RebootAlways     = "always"
+)
+
+// Options are the per-job parameters stored with the job.
+type Options struct {
+	Refresh     bool   `json:"refresh,omitempty"`      // scan: refresh package metadata first
+	NoSnapshot  bool   `json:"no_snapshot,omitempty"`  // apply: user explicitly skipped the snapshot
+	Reboot      string `json:"reboot,omitempty"`       // apply: never | if-required | always
+	ConfirmName string `json:"confirm_name,omitempty"` // apply on a PVE node: must equal the node name
+	Snapshot    string `json:"snapshot,omitempty"`     // rollback: snapshot name (default: newest labrat-*)
+}
+
+// SnapshotPrefix marks snapshots labrat created (and may prune).
+const SnapshotPrefix = "labrat-"
+
+// Runner owns the worker pool.
+type Runner struct {
+	Store  *store.Store
+	PVE    *pve.Client
+	Remote *remote.Runner
+	Vuln   *vuln.Client
+	// LLMKeyEnv is the API key from the environment, used when the
+	// llm_api_key setting is empty.
+	LLMKeyEnv string
+
+	queue   chan int64
+	mu      sync.Mutex
+	wg      sync.WaitGroup
+	ctx     context.Context
+	started bool
+}
+
+// New creates a runner; call Start to launch workers.
+func New(st *store.Store, client *pve.Client, rr *remote.Runner, vc *vuln.Client) *Runner {
+	return &Runner{Store: st, PVE: client, Remote: rr, Vuln: vc, queue: make(chan int64, 4096)}
+}
+
+// Start launches n workers that run until ctx is cancelled.
+func (r *Runner) Start(ctx context.Context, n int) {
+	r.mu.Lock()
+	r.ctx, r.started = ctx, true
+	r.mu.Unlock()
+	for range n {
+		r.wg.Add(1)
+		go func() {
+			defer r.wg.Done()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case id := <-r.queue:
+					r.run(ctx, id)
+				}
+			}
+		}()
+	}
+}
+
+// Wait blocks until all workers have exited.
+func (r *Runner) Wait() { r.wg.Wait() }
+
+// ErrBusy means the host already has a queued or running job.
+var ErrBusy = errors.New("host already has an active job")
+
+// Enqueue validates and queues a job for a host.
+func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h, err := r.Store.Host(ctx, hostID)
+	if err != nil {
+		return 0, err
+	}
+	if _, busy := r.Store.ActiveJob(ctx, hostID); busy {
+		return 0, ErrBusy
+	}
+	switch kind {
+	case KindScan, KindReview:
+	case KindApply:
+		if !h.InScope() {
+			return 0, errors.New("host is out of scope")
+		}
+		if h.Kind == "node" {
+			if opts.ConfirmName != h.Name {
+				return 0, errors.New("type the node name to confirm patching a Proxmox node")
+			}
+		}
+		switch opts.Reboot {
+		case "":
+			opts.Reboot = RebootNever
+		case RebootNever, RebootIfRequired, RebootAlways:
+		default:
+			return 0, fmt.Errorf("invalid reboot policy %q", opts.Reboot)
+		}
+	case KindRollback:
+		if h.Kind == "node" {
+			return 0, errors.New("proxmox nodes cannot be rolled back")
+		}
+	default:
+		return 0, fmt.Errorf("unknown job kind %q", kind)
+	}
+	if kind != KindReview && !h.Present {
+		return 0, errors.New("host is no longer in the Proxmox inventory")
+	}
+	id, err := r.Store.CreateJob(ctx, hostID, kind, opts)
+	if err != nil {
+		return 0, err
+	}
+	select {
+	case r.queue <- id:
+	default:
+		_ = r.Store.FinishJob(ctx, id, "failed", "job queue is full")
+		return 0, errors.New("job queue is full")
+	}
+	return id, nil
+}
+
+func (r *Runner) logf(ctx context.Context, jobID int64, format string, args ...any) {
+	r.Store.Log(context.WithoutCancel(ctx), jobID, fmt.Sprintf(format, args...))
+}
+
+// jobError lets a job end in a status other than failed.
+type jobError struct {
+	status string
+	msg    string
+}
+
+func (e *jobError) Error() string { return e.msg }
+
+func degraded(format string, args ...any) error {
+	return &jobError{status: "degraded", msg: fmt.Sprintf(format, args...)}
+}
+
+func (r *Runner) run(ctx context.Context, id int64) {
+	j, err := r.Store.Job(ctx, id)
+	if err != nil {
+		slog.Error("load job", "id", id, "err", err)
+		return
+	}
+	var opts Options
+	_ = json.Unmarshal([]byte(j.Options), &opts)
+	_ = r.Store.StartJob(ctx, id)
+	r.logf(ctx, id, "%s job started", j.Kind)
+
+	defer func() {
+		if p := recover(); p != nil {
+			slog.Error("job panic", "id", id, "panic", p)
+			_ = r.Store.FinishJob(context.WithoutCancel(ctx), id, "failed", fmt.Sprintf("internal error: %v", p))
+		}
+	}()
+
+	h, err := r.Store.Host(ctx, j.HostID)
+	if err == nil {
+		switch j.Kind {
+		case KindScan:
+			_, err = r.scan(ctx, id, h, opts.Refresh)
+			if err == nil {
+				r.autoReview(ctx, id, h.ID)
+			}
+		case KindApply:
+			err = r.apply(ctx, j, h, opts)
+		case KindRollback:
+			err = r.rollback(ctx, j, h, opts)
+		case KindReview:
+			err = r.review(ctx, id, h.ID)
+		default:
+			err = fmt.Errorf("unknown job kind %q", j.Kind)
+		}
+	}
+
+	status, msg := "ok", ""
+	if err != nil {
+		status, msg = "failed", err.Error()
+		var je *jobError
+		if errors.As(err, &je) {
+			status = je.status
+		}
+		if ctx.Err() != nil {
+			msg = "cancelled: " + msg
+		}
+		r.logf(ctx, id, "%s: %s", status, msg)
+	} else {
+		r.logf(ctx, id, "finished")
+	}
+	_ = r.Store.FinishJob(context.WithoutCancel(ctx), id, status, msg)
+}
+
+// ---- target resolution ----
+
+func (r *Runner) target(ctx context.Context, jobID int64, h *store.Host) (remote.Target, error) {
+	t := remote.Target{Kind: h.Kind, Node: h.Node, VMID: h.VMID}
+	if h.Kind == "node" {
+		return t, nil
+	}
+	if r.PVE == nil {
+		return t, errors.New("proxmox API is not configured")
+	}
+	st, err := r.PVE.Status(ctx, h.Kind, h.Node, h.VMID)
+	if err != nil {
+		return t, fmt.Errorf("guest status: %w", err)
+	}
+	if st.Status != "running" {
+		return t, fmt.Errorf("guest is %s; start it to scan or patch", st.Status)
+	}
+	if h.Kind == "qemu" {
+		info, err := r.PVE.AgentOSInfo(ctx, h.Node, h.VMID)
+		if err != nil {
+			return t, fmt.Errorf("qemu guest agent not responding (install and enable qemu-guest-agent): %w", err)
+		}
+		t.Windows = info.ID == "mswindows"
+		r.logf(ctx, jobID, "guest agent reports %s", firstNonEmpty(info.PrettyName, info.Name, info.ID))
+	}
+	return t, nil
+}
+
+func firstNonEmpty(s ...string) string {
+	for _, v := range s {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// collect runs the scan script and parses its output.
+func (r *Runner) collect(ctx context.Context, jobID int64, t remote.Target, refresh bool) (*collect.Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Minute)
+	defer cancel()
+	res, err := r.Remote.Run(ctx, t, collect.ScanScript(t.Windows, refresh))
+	if err != nil {
+		return nil, err
+	}
+	cr := collect.Parse(res.Stdout)
+	if !cr.Complete {
+		return nil, fmt.Errorf("collector did not finish (exit %d): %s", res.Exit, tail(res.Stderr, 600))
+	}
+	if strings.TrimSpace(res.Stderr) != "" {
+		r.logf(ctx, jobID, "collector stderr: %s", tail(res.Stderr, 600))
+	}
+	return cr, nil
+}
+
+func tail(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= n {
+		return s
+	}
+	return "…" + s[len(s)-n:]
+}
+
+// ---- scan ----
+
+// scan collects, evaluates and stores a full scan. It returns the parsed
+// collector result for callers that need more than the stored summary.
+func (r *Runner) scan(ctx context.Context, jobID int64, h *store.Host, refresh bool) (*collect.Result, error) {
+	scanID, err := r.Store.StartScan(ctx, h.ID)
+	if err != nil {
+		return nil, err
+	}
+	cr, err := r.scanInto(ctx, jobID, scanID, h, refresh)
+	if err != nil {
+		_ = r.Store.FailScan(context.WithoutCancel(ctx), scanID, err.Error())
+		return nil, err
+	}
+	return cr, nil
+}
+
+func (r *Runner) scanInto(ctx context.Context, jobID, scanID int64, h *store.Host, refresh bool) (*collect.Result, error) {
+	t, err := r.target(ctx, jobID, h)
+	if err != nil {
+		return nil, err
+	}
+	r.logf(ctx, jobID, "collecting packages (refresh=%v)", refresh)
+	cr, err := r.collect(ctx, jobID, t, refresh)
+	if err != nil {
+		return nil, err
+	}
+	if refresh && cr.RefreshLog != "" {
+		r.logf(ctx, jobID, "metadata refresh: %s", tail(cr.RefreshLog, 400))
+	}
+
+	sr := &store.ScanResult{Scan: store.Scan{
+		ID: scanID, HostID: h.ID, Platform: cr.Platform(), OSName: cr.OSName(),
+		PackageCount: len(cr.Packages), RebootRequired: cr.RebootRequired, FailedServices: cr.FailedServices,
+	}}
+	if t.Windows && sr.OSName == "" {
+		sr.OSName = "Windows"
+	}
+	for p := range cr.InUse {
+		sr.InUse = append(sr.InUse, p)
+	}
+	sort.Strings(sr.InUse)
+
+	if !cr.Supported() {
+		sr.Status = "unsupported"
+		sr.Error = "no supported package manager found (apk, apt, dnf/yum, Windows Update)"
+		r.logf(ctx, jobID, "platform %q is unsupported; marking host unsupported", sr.Platform)
+		return cr, r.Store.FinishScan(ctx, sr)
+	}
+	r.logf(ctx, jobID, "%s: %d packages installed, %d updates pending", sr.OSName, len(cr.Packages), len(cr.Updates))
+
+	sr.Ecosystem = cr.Ecosystem()
+	if sr.Ecosystem == "" && !t.Windows {
+		sr.Warnings = append(sr.Warnings, "OSV has no data for "+sr.Platform+"; CVEs come from package manager advisories only")
+	}
+	ev := r.Vuln.Evaluate(ctx, sr.Ecosystem, cr.Updates)
+	sr.Warnings = append(sr.Warnings, ev.Warnings...)
+	sr.Vulns = ev.Links
+
+	fixedBy := map[string]int{}
+	fixed, open := map[string]bool{}, map[string]bool{}
+	for _, l := range ev.Links {
+		if l.Status == "fixed" {
+			fixed[l.VulnID] = true
+			fixedBy[l.Package]++
+		} else {
+			open[l.VulnID] = true
+		}
+	}
+	for id := range fixed {
+		delete(open, id)
+		v := ev.Vulns[id]
+		if v == nil {
+			continue
+		}
+		sr.MaxCVSS = max(sr.MaxCVSS, v.CVSSScore)
+		cves := v.CVEs
+		if len(cves) == 0 {
+			cves = []string{v.ID}
+		}
+		for _, c := range cves {
+			if r.Store.IsKEV(ctx, c) {
+				sr.VulnKEV++
+				break
+			}
+		}
+	}
+	sr.VulnFixable, sr.VulnOpen = len(fixed), len(open)
+
+	var scores []int
+	for _, u := range cr.Updates {
+		a := risk.Assess(u, cr.InUse, t.Windows)
+		reasons := a.Reasons
+		if n := fixedBy[u.Name]; n > 0 {
+			reasons = append(reasons, fmt.Sprintf("fixes %d known vulnerabilities", n))
+		}
+		scores = append(scores, a.Score)
+		sr.Updates = append(sr.Updates, store.Update{
+			Name: u.Name, Source: u.Source, Arch: u.Arch, Installed: u.Installed, Candidate: u.Candidate,
+			Action: u.Action, Title: u.Title, KB: u.KB, Category: u.Category, Advisory: u.Advisory, Severity: u.Severity,
+			Jump: a.Jump, Critical: a.Critical, InUse: a.InUse, Reboot: a.Reboot, RiskScore: a.Score, RiskReasons: reasons,
+		})
+	}
+	sr.RiskScore = risk.HostScore(scores)
+	sr.RiskBand = risk.Band(sr.RiskScore)
+	if len(cr.Updates) == 0 {
+		sr.RiskBand = "none"
+	}
+	sr.Status = "ok"
+	if err := r.Store.FinishScan(ctx, sr); err != nil {
+		return nil, err
+	}
+	r.logf(ctx, jobID, "risk %d (%s); %d vulns fixed by updates (%d KEV, max CVSS %.1f), %d still open",
+		sr.RiskScore, sr.RiskBand, sr.VulnFixable, sr.VulnKEV, sr.MaxCVSS, sr.VulnOpen)
+	for _, w := range sr.Warnings {
+		r.logf(ctx, jobID, "warning: %s", w)
+	}
+	return cr, nil
+}
+
+// ---- apply ----
+
+func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Options) error {
+	if !h.InScope() {
+		return errors.New("host is out of scope")
+	}
+	if h.Kind == "node" && opts.ConfirmName != h.Name {
+		return errors.New("node name confirmation does not match")
+	}
+	t, err := r.target(ctx, j.ID, h)
+	if err != nil {
+		return err
+	}
+
+	// Preflight: fresh baseline without refreshing metadata.
+	r.logf(ctx, j.ID, "preflight: collecting baseline")
+	base, err := r.collect(ctx, j.ID, t, false)
+	if err != nil {
+		return fmt.Errorf("preflight: %w", err)
+	}
+	if !base.Supported() {
+		return errors.New("preflight: platform is unsupported")
+	}
+	if len(base.FailedServices) > 0 {
+		r.logf(ctx, j.ID, "preflight: already failed before patching: %s", strings.Join(base.FailedServices, ", "))
+	}
+
+	// Snapshot.
+	switch {
+	case h.Kind == "node":
+		r.logf(ctx, j.ID, "proxmox node: no snapshot possible, proceeding as confirmed")
+	case opts.NoSnapshot:
+		r.logf(ctx, j.ID, "snapshot skipped by request")
+	default:
+		name := SnapshotPrefix + time.Now().UTC().Format("20060102150405")
+		r.logf(ctx, j.ID, "creating snapshot %s", name)
+		sctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+		err := r.PVE.CreateSnapshot(sctx, h.Kind, h.Node, h.VMID, name, "labrat pre-patch snapshot (job "+strconv.FormatInt(j.ID, 10)+")")
+		cancel()
+		if err != nil {
+			return fmt.Errorf("snapshot failed, nothing was changed: %w", err)
+		}
+		_ = r.Store.SetJobSnapshot(ctx, j.ID, name)
+		r.pruneSnapshots(ctx, j.ID, h, name)
+	}
+
+	// Apply.
+	r.logf(ctx, j.ID, "applying updates")
+	actx, cancel := context.WithTimeout(ctx, 2*time.Hour)
+	res, err := r.Remote.Run(actx, t, collect.ApplyScript(t.Windows))
+	cancel()
+	if err != nil {
+		return fmt.Errorf("apply: %w", err)
+	}
+	r.logOutput(ctx, j.ID, res.Stdout, 300)
+	if s := strings.TrimSpace(res.Stderr); s != "" {
+		r.logf(ctx, j.ID, "stderr: %s", tail(s, 2000))
+	}
+	if res.Exit != 0 {
+		return fmt.Errorf("package manager exited with status %d%s", res.Exit, r.rollbackHint(ctx, j.ID))
+	}
+
+	// Reboot.
+	needReboot := opts.Reboot == RebootAlways
+	if opts.Reboot == RebootIfRequired {
+		if post, err := r.collect(ctx, j.ID, t, false); err == nil {
+			needReboot = post.RebootRequired || strings.Contains(res.Stdout, "reboot=True")
+		} else {
+			r.logf(ctx, j.ID, "could not check reboot requirement: %v", err)
+		}
+	}
+	if needReboot {
+		if h.Kind == "node" {
+			r.logf(ctx, j.ID, "reboot required: reboot node %s manually after migrating guests", h.Name)
+		} else if err := r.reboot(ctx, j.ID, h); err != nil {
+			return degraded("updates applied but reboot failed: %v%s", err, r.rollbackHint(ctx, j.ID))
+		}
+	}
+
+	// Health check.
+	r.logf(ctx, j.ID, "health check: rescanning")
+	post, err := r.scan(ctx, j.ID, h, false)
+	if err != nil {
+		return degraded("updates applied but health check failed: %v%s", err, r.rollbackHint(ctx, j.ID))
+	}
+	was := map[string]bool{}
+	for _, s := range base.FailedServices {
+		was[s] = true
+	}
+	var newly []string
+	for _, s := range post.FailedServices {
+		if !was[s] {
+			newly = append(newly, s)
+		}
+	}
+	if len(newly) > 0 {
+		return degraded("services failing after patch: %s%s", strings.Join(newly, ", "), r.rollbackHint(ctx, j.ID))
+	}
+	r.logf(ctx, j.ID, "health check passed; %d updates still pending", len(post.Updates))
+	return nil
+}
+
+func (r *Runner) rollbackHint(ctx context.Context, jobID int64) string {
+	j, err := r.Store.Job(ctx, jobID)
+	if err != nil || j.Snapshot == "" {
+		return ""
+	}
+	return " (snapshot " + j.Snapshot + " is available for rollback)"
+}
+
+func (r *Runner) logOutput(ctx context.Context, jobID int64, out string, maxLines int) {
+	lines := strings.Split(strings.ReplaceAll(strings.TrimSpace(out), "\r\n", "\n"), "\n")
+	if len(lines) > maxLines {
+		r.logf(ctx, jobID, "… %d earlier lines omitted", len(lines)-maxLines)
+		lines = lines[len(lines)-maxLines:]
+	}
+	for _, l := range lines {
+		if l = strings.TrimRight(l, " \r"); l != "" {
+			r.Store.Log(context.WithoutCancel(ctx), jobID, "| "+l)
+		}
+	}
+}
+
+func (r *Runner) snapshotKeep(ctx context.Context) int {
+	n, err := strconv.Atoi(r.Store.Setting(ctx, "snapshot_keep"))
+	if err != nil || n < 1 {
+		return 2
+	}
+	return n
+}
+
+// pruneSnapshots deletes the oldest labrat snapshots beyond the keep count.
+func (r *Runner) pruneSnapshots(ctx context.Context, jobID int64, h *store.Host, keepName string) {
+	snaps, err := r.PVE.Snapshots(ctx, h.Kind, h.Node, h.VMID)
+	if err != nil {
+		r.logf(ctx, jobID, "could not list snapshots for pruning: %v", err)
+		return
+	}
+	var ours []pve.Snapshot
+	for _, s := range snaps {
+		if strings.HasPrefix(s.Name, SnapshotPrefix) {
+			ours = append(ours, s)
+		}
+	}
+	sort.Slice(ours, func(i, k int) bool { return ours[i].Name > ours[k].Name }) // timestamped names: newest first
+	keep := r.snapshotKeep(ctx)
+	for i, s := range ours {
+		if i < keep || s.Name == keepName {
+			continue
+		}
+		r.logf(ctx, jobID, "pruning old snapshot %s", s.Name)
+		if err := r.PVE.DeleteSnapshot(ctx, h.Kind, h.Node, h.VMID, s.Name); err != nil {
+			r.logf(ctx, jobID, "could not delete snapshot %s: %v", s.Name, err)
+		}
+	}
+}
+
+func (r *Runner) reboot(ctx context.Context, jobID int64, h *store.Host) error {
+	r.logf(ctx, jobID, "rebooting guest")
+	rctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	if err := r.PVE.Power(rctx, h.Kind, h.Node, h.VMID, "reboot"); err != nil {
+		return err
+	}
+	return r.waitUp(ctx, jobID, h)
+}
+
+// waitUp waits until the guest accepts commands again.
+func (r *Runner) waitUp(ctx context.Context, jobID int64, h *store.Host) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	select {
+	case <-time.After(10 * time.Second):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	for {
+		var err error
+		if h.Kind == "qemu" {
+			err = r.PVE.AgentPing(ctx, h.Node, h.VMID)
+		} else {
+			var res *remote.Result
+			res, err = r.Remote.Run(ctx, remote.Target{Kind: h.Kind, Node: h.Node, VMID: h.VMID}, "true\n")
+			if err == nil && res.Exit != 0 {
+				err = fmt.Errorf("exit %d", res.Exit)
+			}
+		}
+		if err == nil {
+			r.logf(ctx, jobID, "guest is back up")
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("guest did not come back within 10 minutes: %w", err)
+		case <-tick.C:
+		}
+	}
+}
+
+// ---- rollback ----
+
+func (r *Runner) rollback(ctx context.Context, j *store.Job, h *store.Host, opts Options) error {
+	if h.Kind == "node" {
+		return errors.New("proxmox nodes cannot be rolled back")
+	}
+	if r.PVE == nil {
+		return errors.New("proxmox API is not configured")
+	}
+	snaps, err := r.PVE.Snapshots(ctx, h.Kind, h.Node, h.VMID)
+	if err != nil {
+		return err
+	}
+	name := opts.Snapshot
+	if name == "" {
+		for _, s := range snaps {
+			if strings.HasPrefix(s.Name, SnapshotPrefix) && s.Name > name {
+				name = s.Name
+			}
+		}
+		if name == "" {
+			return errors.New("no labrat snapshot found")
+		}
+	} else {
+		found := false
+		for _, s := range snaps {
+			found = found || s.Name == name
+		}
+		if !found {
+			return fmt.Errorf("snapshot %q not found", name)
+		}
+	}
+	_ = r.Store.SetJobSnapshot(ctx, j.ID, name)
+	r.logf(ctx, j.ID, "rolling back to %s", name)
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	err = r.PVE.RollbackSnapshot(rctx, h.Kind, h.Node, h.VMID, name)
+	cancel()
+	if err != nil {
+		return err
+	}
+	if err := r.waitUp(ctx, j.ID, h); err != nil {
+		return degraded("rolled back but %v", err)
+	}
+	if _, err := r.scan(ctx, j.ID, h, false); err != nil {
+		return degraded("rolled back but rescan failed: %v", err)
+	}
+	return nil
+}
+
+// ---- review ----
+
+// LLMSettings reads the provider configuration.
+func (r *Runner) LLMSettings(ctx context.Context) llm.Settings {
+	s := llm.Settings{
+		Provider: r.Store.Setting(ctx, "llm_provider"),
+		Model:    r.Store.Setting(ctx, "llm_model"),
+		BaseURL:  r.Store.Setting(ctx, "llm_base_url"),
+		APIKey:   r.Store.Setting(ctx, "llm_api_key"),
+		Effort:   r.Store.Setting(ctx, "llm_effort"),
+	}
+	if s.APIKey == "" {
+		s.APIKey = r.LLMKeyEnv
+	}
+	if s.APIKey == "" && s.Provider == "anthropic" {
+		s.APIKey = os.Getenv("ANTHROPIC_API_KEY")
+	}
+	return s
+}
+
+func (r *Runner) autoReview(ctx context.Context, jobID int64, hostID string) {
+	if r.Store.Setting(ctx, "llm_auto") != "1" || r.Store.Setting(ctx, "llm_provider") == "" || r.Store.Setting(ctx, "llm_provider") == "none" {
+		return
+	}
+	h, err := r.Store.Host(ctx, hostID)
+	if err != nil || h.Scan == nil || h.Scan.UpdateCount == 0 {
+		return
+	}
+	if err := r.review(ctx, jobID, hostID); err != nil {
+		r.logf(ctx, jobID, "warning: llm review failed: %v", err)
+	}
+}
+
+func (r *Runner) review(ctx context.Context, jobID int64, hostID string) error {
+	h, err := r.Store.Host(ctx, hostID)
+	if err != nil {
+		return err
+	}
+	if h.Scan == nil {
+		return errors.New("host has no successful scan to review")
+	}
+	if h.Scan.Status != "ok" {
+		return errors.New("host platform is unsupported")
+	}
+	rev, err := llm.New(r.LLMSettings(ctx))
+	if err != nil {
+		return err
+	}
+	updates, err := r.Store.Updates(ctx, h.Scan.ID)
+	if err != nil {
+		return err
+	}
+	if len(updates) == 0 {
+		r.logf(ctx, jobID, "no pending updates; nothing to review")
+		return nil
+	}
+	vulns, err := r.Store.ScanVulns(ctx, h.Scan.ID)
+	if err != nil {
+		return err
+	}
+	r.logf(ctx, jobID, "requesting review from %s", rev.Name())
+	out, err := rev.Review(ctx, llm.BuildPrompt(h, h.Scan, updates, vulns))
+	if err != nil {
+		return err
+	}
+	b, _ := json.Marshal(out)
+	if err := r.Store.SetLLMReview(ctx, h.Scan.ID, string(b)); err != nil {
+		return err
+	}
+	r.logf(ctx, jobID, "llm verdict: %s — %s", out.Risk, out.Summary)
+	return nil
+}
+
+// ---- inventory & schedule ----
+
+// SyncInventory pulls guests and nodes from PVE into the host table.
+func (r *Runner) SyncInventory(ctx context.Context) (int, error) {
+	if r.PVE == nil {
+		return 0, errors.New("proxmox API is not configured")
+	}
+	guests, err := r.PVE.Guests(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("list guests: %w", err)
+	}
+	nodes, err := r.PVE.Nodes(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("list nodes: %w", err)
+	}
+	var hosts []store.Host
+	addrs := map[string]string{}
+	for _, n := range nodes {
+		status := "offline"
+		if n.Online == 1 {
+			status = "online"
+		}
+		if n.IP != "" {
+			addrs[n.Name] = n.IP
+		}
+		hosts = append(hosts, store.Host{ID: "node/" + n.Name, Kind: "node", Node: n.Name, Name: n.Name, Status: status})
+	}
+	for _, g := range guests {
+		name := g.Name
+		if name == "" {
+			name = fmt.Sprintf("%s-%d", g.Type, g.VMID)
+		}
+		hosts = append(hosts, store.Host{ID: fmt.Sprintf("%s/%d", g.Type, g.VMID), Kind: g.Type, Node: g.Node, VMID: g.VMID, Name: name, Status: g.Status, Tags: g.Tags})
+	}
+	r.Remote.SetNodeAddrs(addrs)
+	return len(hosts), r.Store.SyncHosts(ctx, hosts)
+}
+
+// ScanAll queues a scan for every in-scope, reachable host without an active job.
+func (r *Runner) ScanAll(ctx context.Context, refresh bool) (int, error) {
+	hosts, err := r.Store.Hosts(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, h := range hosts {
+		if !h.InScope() || (h.Kind != "node" && h.Status != "running") || (h.Kind == "node" && h.Status != "online") {
+			continue
+		}
+		if h.Scan != nil && h.Scan.Status == "unsupported" {
+			continue
+		}
+		if _, err := r.Enqueue(ctx, h.ID, KindScan, Options{Refresh: refresh}); err == nil {
+			n++
+		}
+	}
+	return n, nil
+}
+
+// Schedule syncs inventory and scans every interval, refreshes KEV daily and
+// prunes old jobs. It blocks until ctx is cancelled.
+func (r *Runner) Schedule(ctx context.Context, interval time.Duration) {
+	kevEvery := 24 * time.Hour
+	var lastKEV time.Time
+	tick := func() {
+		if time.Since(lastKEV) >= kevEvery || r.Store.KEVCount(ctx) == 0 {
+			if n, err := r.Vuln.RefreshKEV(ctx); err != nil {
+				slog.Warn("KEV refresh failed", "err", err)
+			} else {
+				lastKEV = time.Now()
+				slog.Info("KEV catalog refreshed", "entries", n)
+			}
+		}
+		if _, err := r.SyncInventory(ctx); err != nil {
+			slog.Warn("inventory sync failed", "err", err)
+		}
+		if interval > 0 {
+			if n, err := r.ScanAll(ctx, true); err == nil {
+				slog.Info("scheduled scans queued", "count", n)
+			}
+		}
+		_ = r.Store.PruneJobs(ctx, 30*24*time.Hour)
+		_ = r.Store.PurgeSessions(ctx)
+	}
+	tick()
+	period := interval
+	if period <= 0 || period > kevEvery {
+		period = kevEvery
+	}
+	t := time.NewTicker(period)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			tick()
+		}
+	}
+}

@@ -1,0 +1,110 @@
+# labrat collector: prints @@SECTION blocks parsed by internal/collect.
+# Expects LABRAT_REFRESH (1|0) to be set by the caller.
+export LC_ALL=C DEBIAN_FRONTEND=noninteractive PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+: "${LABRAT_REFRESH:=1}"
+
+sec() { echo "@@SECTION $1"; }
+
+sec os
+cat /etc/os-release 2>/dev/null
+ID=""; ID_LIKE=""
+. /etc/os-release 2>/dev/null
+
+fam=unknown
+case " $ID $ID_LIKE " in
+  *" alpine "*) fam=apk ;;
+  *" debian "*|*" ubuntu "*) fam=apt ;;
+  *" rhel "*|*" fedora "*|*" centos "*|*" rocky "*|*" almalinux "*) fam=dnf ;;
+esac
+DNF=dnf
+if [ "$fam" = dnf ] && ! command -v dnf >/dev/null 2>&1; then DNF=yum; fi
+
+sec family
+echo "$fam"
+sec kernel
+uname -r 2>/dev/null
+if command -v pveversion >/dev/null 2>&1; then
+  sec pveversion
+  pveversion 2>/dev/null
+fi
+
+case "$fam" in
+apt)
+  if [ "$LABRAT_REFRESH" = 1 ]; then
+    sec refresh
+    apt-get update -q 2>&1 | tail -n 15
+  fi
+  sec installed
+  dpkg-query -W -f '${Status}\t${Package}\t${Version}\t${Source}\t${Architecture}\n' 2>/dev/null | awk -F'\t' '$1 ~ /installed$/ && $1 !~ /config-files/ {print $2"\t"$3"\t"$4"\t"$5}'
+  sec updates
+  apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep -E '^(Inst|Remv) '
+  ;;
+apk)
+  if [ "$LABRAT_REFRESH" = 1 ]; then
+    sec refresh
+    apk update 2>&1 | tail -n 15
+  fi
+  sec installed
+  grep -E '^[PVoA]:|^$' /lib/apk/db/installed 2>/dev/null
+  sec updates
+  apk upgrade --simulate --no-progress 2>/dev/null
+  ;;
+dnf)
+  if [ "$LABRAT_REFRESH" = 1 ]; then
+    sec refresh
+    $DNF -q makecache 2>&1 | tail -n 15
+  fi
+  sec installed
+  rpm -qa --qf '%{NAME}\t%{EPOCH}:%{VERSION}-%{RELEASE}\t%{SOURCERPM}\t%{ARCH}\n' 2>/dev/null
+  sec updates
+  $DNF -q check-update 2>/dev/null
+  sec advisories
+  if [ "$DNF" = dnf ] && dnf --version 2>/dev/null | grep -q '^dnf5'; then
+    dnf -q advisory list --with-cve 2>/dev/null
+  else
+    $DNF -q updateinfo list --with-cve 2>/dev/null
+    sec advisories_sev
+    $DNF -q updateinfo list 2>/dev/null
+  fi
+  ;;
+esac
+
+sec reboot
+if [ -f /var/run/reboot-required ] || [ -f /run/reboot-required ]; then
+  echo yes
+elif [ "$fam" = dnf ] && command -v needs-restarting >/dev/null 2>&1; then
+  needs-restarting -r >/dev/null 2>&1 || echo yes
+fi
+
+sec failed
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}'
+elif command -v rc-status >/dev/null 2>&1; then
+  rc-status --crashed 2>/dev/null
+fi
+
+sec inuse
+files=$( { for p in /proc/[0-9]*; do
+    readlink "$p/exe" 2>/dev/null
+    awk '$6 ~ /\.so/ {print $6}' "$p/maps" 2>/dev/null
+  done; } | sed 's/ (deleted)$//' | sort -u )
+case "$fam" in
+apt)
+  for f in $files; do echo "$f"; case "$f" in /usr/*) echo "${f#/usr}" ;; esac; done \
+    | xargs -r dpkg -S 2>/dev/null | grep -v '^diversion' | sed 's/: \/.*$//' | tr ',' '\n' | sed 's/^ *//; s/:.*$//' | sort -u
+  ;;
+dnf)
+  echo "$files" | xargs -r rpm -qf --qf '%{NAME}\n' 2>/dev/null | grep -v ' ' | sort -u
+  ;;
+apk)
+  echo "$files" | xargs -r apk info --who-owns 2>/dev/null | sed -n 's/.* is owned by //p' | sort -u
+  ;;
+esac
+
+sec services
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}'
+elif command -v rc-status >/dev/null 2>&1; then
+  rc-status -s 2>/dev/null | awk '/started/ {print $1}'
+fi
+sec end

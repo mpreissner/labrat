@@ -1,0 +1,9 @@
+{{define "content"}}
+<section class="card">
+  <h1>New API token</h1>
+  <p>Copy it now; it is stored hashed and cannot be shown again. Any previous token no longer works.</p>
+  <pre class="copy">{{.Token}}</pre>
+  <p>Use it as <code>Authorization: Bearer &lt;token&gt;</code> against <code>/api/v1/…</code>.</p>
+  <p><a href="/settings">Back to settings</a></p>
+</section>
+{{end}}

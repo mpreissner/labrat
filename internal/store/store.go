@@ -753,6 +753,17 @@ func (s *Store) StartJob(ctx context.Context, id int64) error {
 	return err
 }
 
+// ClaimJob marks a queued job running. It reports false when the job is no
+// longer queued (cancelled while it waited), so it is not run.
+func (s *Store) ClaimJob(ctx context.Context, id int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE jobs SET status='running', started_at=? WHERE id=? AND status='queued'`, now(), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 func (s *Store) SetJobSnapshot(ctx context.Context, id int64, snap string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET snapshot=? WHERE id=?`, snap, id)
 	return err

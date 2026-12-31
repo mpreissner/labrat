@@ -62,6 +62,7 @@ type Runner struct {
 	LLMKeyEnv string
 
 	queue   chan int64
+	reviews chan int64 // LLM reviews: one worker, so a local model gets one request at a time
 	mu      sync.Mutex
 	wg      sync.WaitGroup
 	ctx     context.Context
@@ -70,28 +71,33 @@ type Runner struct {
 
 // New creates a runner; call Start to launch workers.
 func New(st *store.Store, client *pve.Client, rr *remote.Runner, vc *vuln.Client) *Runner {
-	return &Runner{Store: st, PVE: client, Remote: rr, Vuln: vc, queue: make(chan int64, 4096)}
+	return &Runner{Store: st, PVE: client, Remote: rr, Vuln: vc, queue: make(chan int64, 4096), reviews: make(chan int64, 4096)}
 }
 
-// Start launches n workers that run until ctx is cancelled.
+// Start launches n job workers, plus one worker for LLM reviews, that run
+// until ctx is cancelled. Reviews have their own single worker so they never
+// hold up scans or applies, and so a local model server, which usually
+// handles one request at a time, is not sent several at once.
 func (r *Runner) Start(ctx context.Context, n int) {
 	r.mu.Lock()
 	r.ctx, r.started = ctx, true
 	r.mu.Unlock()
-	for range n {
-		r.wg.Add(1)
-		go func() {
-			defer r.wg.Done()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case id := <-r.queue:
-					r.run(ctx, id)
-				}
+	work := func(q chan int64) {
+		defer r.wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case id := <-q:
+				r.run(ctx, id)
 			}
-		}()
+		}
 	}
+	r.wg.Add(n + 1)
+	for range n {
+		go work(r.queue)
+	}
+	go work(r.reviews)
 }
 
 // Wait blocks until all workers have exited.
@@ -108,8 +114,16 @@ func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options)
 	if err != nil {
 		return 0, err
 	}
-	if _, busy := r.Store.ActiveJob(ctx, hostID); busy {
-		return 0, ErrBusy
+	if a, busy := r.Store.ActiveJob(ctx, hostID); busy {
+		// A review still waiting its turn gives way to any other job: the
+		// host's next scan queues a fresh one.
+		if a.Kind != KindReview || a.Status != "queued" || kind == KindReview {
+			return 0, ErrBusy
+		}
+		_ = r.Store.FinishJob(ctx, a.ID, "failed", "cancelled: superseded by a "+kind+" job")
+		if _, busy := r.Store.ActiveJob(ctx, hostID); busy {
+			return 0, ErrBusy
+		}
 	}
 	switch kind {
 	case KindScan, KindReview:
@@ -143,8 +157,12 @@ func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options)
 	if err != nil {
 		return 0, err
 	}
+	q := r.queue
+	if kind == KindReview {
+		q = r.reviews
+	}
 	select {
-	case r.queue <- id:
+	case q <- id:
 	default:
 		_ = r.Store.FinishJob(ctx, id, "failed", "job queue is full")
 		return 0, errors.New("job queue is full")
@@ -176,7 +194,9 @@ func (r *Runner) run(ctx context.Context, id int64) {
 	}
 	var opts Options
 	_ = json.Unmarshal([]byte(j.Options), &opts)
-	_ = r.Store.StartJob(ctx, id)
+	if ok, err := r.Store.ClaimJob(ctx, id); err != nil || !ok {
+		return // cancelled while it waited
+	}
 	r.logf(ctx, id, "%s job started", j.Kind)
 
 	defer func() {
@@ -191,9 +211,6 @@ func (r *Runner) run(ctx context.Context, id int64) {
 		switch j.Kind {
 		case KindScan:
 			_, err = r.scan(ctx, id, h, opts.Refresh)
-			if err == nil {
-				r.autoReview(ctx, id, h.ID)
-			}
 		case KindApply:
 			err = r.apply(ctx, j, h, opts)
 		case KindRollback:
@@ -220,6 +237,9 @@ func (r *Runner) run(ctx context.Context, id int64) {
 		r.logf(ctx, id, "finished")
 	}
 	_ = r.Store.FinishJob(context.WithoutCancel(ctx), id, status, msg)
+	if j.Kind == KindScan && err == nil && ctx.Err() == nil {
+		r.autoReview(ctx, id, j.HostID)
+	}
 }
 
 // ---- target resolution ----
@@ -675,17 +695,22 @@ func (r *Runner) LLMSettings(ctx context.Context) llm.Settings {
 	return s
 }
 
-func (r *Runner) autoReview(ctx context.Context, jobID int64, hostID string) {
+// autoReview queues an LLM review after a successful scan, when automatic
+// reviews are on and the host has pending updates.
+func (r *Runner) autoReview(ctx context.Context, scanJobID int64, hostID string) {
 	if r.Store.Setting(ctx, "llm_auto") != "1" || r.Store.Setting(ctx, "llm_provider") == "" || r.Store.Setting(ctx, "llm_provider") == "none" {
 		return
 	}
 	h, err := r.Store.Host(ctx, hostID)
-	if err != nil || h.Scan == nil || h.Scan.UpdateCount == 0 {
+	if err != nil || h.Scan == nil || h.Scan.Status != "ok" || h.Scan.UpdateCount == 0 {
 		return
 	}
-	if err := r.review(ctx, jobID, hostID); err != nil {
-		r.logf(ctx, jobID, "warning: llm review failed: %v", err)
+	id, err := r.Enqueue(ctx, hostID, KindReview, Options{})
+	if err != nil {
+		r.logf(ctx, scanJobID, "warning: could not queue llm review: %v", err)
+		return
 	}
+	r.logf(ctx, scanJobID, "queued llm review as job %d", id)
 }
 
 func (r *Runner) review(ctx context.Context, jobID int64, hostID string) error {

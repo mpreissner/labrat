@@ -4,6 +4,8 @@ export LC_ALL=C DEBIAN_FRONTEND=noninteractive PATH="/usr/local/sbin:/usr/local/
 : "${LABRAT_REFRESH:=1}"
 
 sec() { echo "@@SECTION $1"; }
+# rc NAME CODE records a command's exit status for the parser.
+rc() { echo "@@SECTION rc_$1"; echo "$2"; }
 
 sec os
 cat /etc/os-release 2>/dev/null
@@ -37,7 +39,9 @@ apt)
   sec installed
   dpkg-query -W -f '${Status}\t${Package}\t${Version}\t${Source}\t${Architecture}\n' 2>/dev/null | awk -F'\t' '$1 ~ /installed$/ && $1 !~ /config-files/ {print $2"\t"$3"\t"$4"\t"$5}'
   sec updates
-  apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep -E '^(Inst|Remv) '
+  out=$(apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null); code=$?
+  printf '%s\n' "$out" | grep -E '^(Inst|Remv) '
+  rc updates $code
   ;;
 apk)
   if [ "$LABRAT_REFRESH" = 1 ]; then
@@ -48,6 +52,7 @@ apk)
   grep -E '^[PVoA]:|^$' /lib/apk/db/installed 2>/dev/null
   sec updates
   apk upgrade --simulate --no-progress 2>/dev/null
+  rc updates $?
   ;;
 dnf)
   if [ "$LABRAT_REFRESH" = 1 ]; then
@@ -58,11 +63,14 @@ dnf)
   rpm -qa --qf '%{NAME}\t%{EPOCH}:%{VERSION}-%{RELEASE}\t%{SOURCERPM}\t%{ARCH}\n' 2>/dev/null
   sec updates
   $DNF -q check-update 2>/dev/null
+  rc updates $?
   sec advisories
   if [ "$DNF" = dnf ] && dnf --version 2>/dev/null | grep -q '^dnf5'; then
     dnf -q advisory list --with-cve 2>/dev/null
+    rc advisories $?
   else
     $DNF -q updateinfo list --with-cve 2>/dev/null
+    rc advisories $?
     sec advisories_sev
     $DNF -q updateinfo list 2>/dev/null
   fi

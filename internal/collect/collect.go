@@ -5,6 +5,7 @@ package collect
 import (
 	_ "embed"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"sort"
 	"strconv"
@@ -80,6 +81,11 @@ type Result struct {
 	Services       []string
 	RefreshLog     string
 	Complete       bool
+	// UpdateError is set when the package manager failed to list updates, so
+	// an empty Updates list must not be read as "fully patched".
+	UpdateError string
+	// Warnings are non-fatal collector problems, such as a failed advisory lookup.
+	Warnings []string
 
 	// Docker is set when the host runs (or has) a container engine.
 	Docker         bool
@@ -203,6 +209,43 @@ func Sections(out string) (map[string][]string, []string) {
 	return secs, order
 }
 
+// exitProblems checks the exit codes the collector recorded in rc_* sections.
+// Output from older scripts has no rc_* sections and is trusted as before.
+func exitProblems(family string, secs map[string][]string) (updateErr string, warnings []string) {
+	code := func(name string) (int, bool) {
+		lines, ok := secs["rc_"+name]
+		if !ok {
+			return 0, false
+		}
+		n, err := strconv.Atoi(firstNonEmpty(lines))
+		if err != nil {
+			return -1, true
+		}
+		return n, true
+	}
+	cmd := map[string]string{"apt": "apt-get dist-upgrade --simulate", "apk": "apk upgrade --simulate", "dnf": "dnf check-update"}[family]
+	if c, ok := code("updates"); ok && c != 0 && !(family == "dnf" && c == 100) { // dnf check-update exits 100 when updates exist
+		updateErr = fmt.Sprintf("%s failed (%s); pending updates are unknown", cmd, DescribeExit(c))
+	}
+	if c, ok := code("advisories"); ok && c != 0 {
+		warnings = append(warnings, fmt.Sprintf("dnf advisory lookup failed (%s); updates have no advisory or severity data", DescribeExit(c)))
+	}
+	return updateErr, warnings
+}
+
+// DescribeExit explains a shell exit status, calling out signals.
+func DescribeExit(c int) string {
+	switch {
+	case c == 137:
+		return "exit 137: killed, most likely out of memory; give the guest more RAM or swap"
+	case c > 128 && c < 160:
+		return fmt.Sprintf("exit %d: killed by signal %d", c, c-128)
+	case c < 0:
+		return "unreadable exit status"
+	}
+	return fmt.Sprintf("exit %d", c)
+}
+
 // Parse interprets the collector output.
 func Parse(out string) *Result {
 	secs, _ := Sections(out)
@@ -232,6 +275,7 @@ func Parse(out string) *Result {
 		r.Updates = ParseWU(secs["wu"])
 	}
 	fillInstalled(r.Updates, r.Packages)
+	r.UpdateError, r.Warnings = exitProblems(r.Family, secs)
 
 	for _, l := range secs["reboot"] {
 		if strings.TrimSpace(l) == "yes" {

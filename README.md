@@ -15,10 +15,13 @@ For each in-scope host it:
    - Windows: the CVE IDs Microsoft publishes with each update.
 
    All of them are enriched with the CISA KEV catalog and FIRST EPSS scores.
-3. **Scores upgrade risk** (0–100). The score is based on the size of the version jump, critical
-   packages (kernel, libc, systemd, openssl, docker, PVE/QEMU and others), packages used by running
-   processes, reboot requirements and services that are already failing. Optionally, an LLM (Anthropic or
-   any OpenAI-compatible local server) can review the plan and add its own opinion.
+3. **Scores upgrade risk** (0–100): the chance an update breaks something. The score follows the size of
+   the version jump. Distribution stable and security updates (`~deb13u1`, `+deb12u6`, Ubuntu SRUs,
+   `.el9_4` errata) count as low-risk "stable" changes even when the upstream number moves. Being a core
+   package (kernel, libc, systemd, openssl, docker, PVE/QEMU and others) or used by a running process adds
+   weight only on real upstream upgrades. Reboots and restarts are flagged as downtime but don't raise the
+   score. Optionally, an LLM (Anthropic or any OpenAI-compatible local server) can review the plan and add
+   its own opinion.
 4. **Applies updates safely**:
    - takes a pre-patch Proxmox snapshot;
    - runs the upgrade;

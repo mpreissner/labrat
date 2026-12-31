@@ -13,7 +13,7 @@ import (
 // Assessment is the heuristic verdict for one update.
 type Assessment struct {
 	Score    int
-	Jump     string // major | minor | patch | release | none | unknown
+	Jump     string // major | minor | patch | release | stable | none | unknown | new | removed
 	Critical bool
 	InUse    bool
 	Reboot   bool
@@ -39,6 +39,17 @@ var rebootPrefixes = []string{
 	"libc6", "glibc", "musl", "systemd", "dbus", "intel-microcode", "amd64-microcode", "linux-firmware",
 }
 
+// dataPackages ship data rather than code (time zones, CA bundles, signing
+// keys). Their versions are often dates, so a "major" jump means nothing.
+var dataPackages = []string{
+	"tzdata", "ca-certificates", "distro-info-data", "publicsuffix", "iso-codes",
+}
+
+// IsDataPackage reports whether a package carries only data.
+func IsDataPackage(name string) bool {
+	return hasPrefix(name, dataPackages) || strings.HasSuffix(name, "-keyring") || strings.HasSuffix(name, "-keyrings")
+}
+
 func hasPrefix(name string, list []string) bool {
 	for _, p := range list {
 		if strings.HasPrefix(name, p) {
@@ -58,8 +69,34 @@ func NeedsReboot(name string) bool { return hasPrefix(name, rebootPrefixes) }
 
 var digits = regexp.MustCompile(`\d+`)
 
-// VersionJump classifies the change between two package versions.
+// stableMarker matches the version tags distributions put on maintenance
+// builds for an already released stable branch: Debian point/security
+// updates (~deb13u1, +deb12u6), Ubuntu SRUs (0ubuntu0.24.04.1, +esm) and
+// RHEL-family z-stream errata (.el9_4).
+var stableMarker = regexp.MustCompile(`[~+]deb\d+u\d+|ubuntu\d+\.\d+|\+esm\d*|\.el\d+_\d+`)
+
+// IsStableUpdate reports whether the candidate version is a distribution
+// maintenance build for a stable release, which is backported and vetted not
+// to change behaviour even when the upstream number moves.
+func IsStableUpdate(to string) bool { return stableMarker.MatchString(to) }
+
+// VersionJump classifies the change between two package versions. An update
+// that keeps the upstream major version and carries a distribution
+// stable-update marker is "stable", whatever its upstream minor or patch
+// number does: systemd 257.8-1~deb13u2 -> 257.13-1~deb13u1 is a Debian point
+// release, not a minor upgrade.
 func VersionJump(from, to string) string {
+	j := rawJump(from, to)
+	switch j {
+	case "minor", "patch", "release":
+		if IsStableUpdate(to) {
+			return "stable"
+		}
+	}
+	return j
+}
+
+func rawJump(from, to string) string {
 	if from == "" || to == "" {
 		return "unknown"
 	}
@@ -116,44 +153,72 @@ func splitRelease(v string) (string, string) {
 	return v, ""
 }
 
-var jumpScore = map[string]int{"major": 40, "minor": 20, "patch": 8, "release": 3, "unknown": 8}
+var jumpScore = map[string]int{"major": 40, "minor": 20, "patch": 8, "release": 3, "stable": 3, "unknown": 8, "new": 10, "removed": 10}
 
-// Assess scores a single update.
+// coreWeight is what being a core package adds for each kind of change. Core
+// packages are the riskiest to change behaviour, but distribution stable
+// updates to them are routine and well tested, so the weight follows the size
+// of the jump rather than applying to every update.
+var coreWeight = map[string]int{"major": 25, "minor": 15, "patch": 5, "unknown": 10, "new": 5, "removed": 15}
+
+// inUseWeight is what a running process using the package adds. Only real
+// upstream changes count: for small updates being in use means a service
+// restart, which is disruption, not a risk of breakage.
+var inUseWeight = map[string]int{"major": 15, "minor": 10}
+
+// Assess scores a single update. The score estimates the chance the update
+// breaks something; restarts and reboots it needs are reported as reasons
+// and flags but do not raise the score.
 func Assess(u collect.Update, inUse map[string]bool, windows bool) Assessment {
-	var a Assessment
 	if windows {
 		return assessWindows(u)
 	}
+	var a Assessment
 	a.Jump = VersionJump(u.Installed, u.Candidate)
 	switch u.Action {
 	case "install":
 		a.Jump = "new"
-		a.Score += 10
-		a.Reasons = append(a.Reasons, "new package pulled in (+10)")
 	case "remove":
 		a.Jump = "removed"
-		a.Score += 10
-		a.Reasons = append(a.Reasons, "package will be removed (+10)")
-	default:
-		if s := jumpScore[a.Jump]; s > 0 {
-			a.Score += s
-			a.Reasons = append(a.Reasons, fmt.Sprintf("%s version change (+%d)", a.Jump, s))
+	}
+	add := func(n int, why string) {
+		if n > 0 {
+			a.Score += n
+			a.Reasons = append(a.Reasons, fmt.Sprintf("%s (+%d)", why, n))
+		} else {
+			a.Reasons = append(a.Reasons, why)
 		}
 	}
-	if IsCritical(u.Name, u.Source) {
+	data := IsDataPackage(u.Name) && a.Jump != "removed"
+	switch {
+	case data:
+		add(2, "data-only package (time zones, certificates or keys)")
+	case a.Jump == "new":
+		add(jumpScore[a.Jump], "new package pulled in")
+	case a.Jump == "removed":
+		add(jumpScore[a.Jump], "package will be removed")
+	case a.Jump == "stable":
+		add(jumpScore[a.Jump], "distribution stable update")
+	default:
+		if s := jumpScore[a.Jump]; s > 0 {
+			add(s, a.Jump+" version change")
+		}
+	}
+	if IsCritical(u.Name, u.Source) && !data {
 		a.Critical = true
-		a.Score += 25
-		a.Reasons = append(a.Reasons, "core system / service package (+25)")
+		add(coreWeight[a.Jump], "core system / service package")
 	}
 	if inUse[u.Name] {
 		a.InUse = true
-		a.Score += 15
-		a.Reasons = append(a.Reasons, "loaded by a running process (+15)")
+		if w := inUseWeight[a.Jump]; w > 0 {
+			add(w, "loaded by a running process")
+		} else {
+			add(0, "loaded by a running process (restart needed)")
+		}
 	}
 	if u.Reboot || NeedsReboot(u.Name) {
 		a.Reboot = true
-		a.Score += 10
-		a.Reasons = append(a.Reasons, "needs a reboot (+10)")
+		add(0, "needs a reboot")
 	}
 	a.Score = min(a.Score, 100)
 	return a
@@ -181,10 +246,8 @@ func assessWindows(u collect.Update) Assessment {
 	}
 	if u.Reboot {
 		a.Reboot = true
-		a.Score += 10
-		a.Reasons = append(a.Reasons, "needs a reboot (+10)")
+		a.Reasons = append(a.Reasons, "needs a reboot")
 	}
-	a.Score = min(a.Score, 100)
 	return a
 }
 

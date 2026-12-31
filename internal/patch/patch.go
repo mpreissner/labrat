@@ -357,10 +357,16 @@ func (r *Runner) scanInto(ctx context.Context, jobID, scanID int64, h *store.Hos
 	r.logf(ctx, jobID, "%s: %d packages installed, %d updates pending", sr.OSName, len(cr.Packages), len(cr.Updates))
 
 	sr.Ecosystem = cr.Ecosystem()
-	if sr.Ecosystem == "" && !t.Windows {
+	if sr.Ecosystem == "" && !t.Windows && cr.OSID() != "ol" { // Oracle Linux uses its OVAL feed
 		sr.Warnings = append(sr.Warnings, "OSV has no data for "+sr.Platform+"; CVEs come from package manager advisories only")
 	}
-	ev := r.Vuln.Evaluate(ctx, sr.Ecosystem, cr.Updates)
+	ev := r.Vuln.EvaluateHost(ctx, vuln.Host{
+		Ecosystem: sr.Ecosystem,
+		OSID:      cr.OSID(),
+		OSVersion: cr.OSVersionID(),
+		Packages:  cr.Packages,
+		Updates:   cr.Updates,
+	})
 	sr.Warnings = append(sr.Warnings, ev.Warnings...)
 	sr.Vulns = ev.Links
 

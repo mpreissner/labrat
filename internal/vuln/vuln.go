@@ -36,10 +36,15 @@ type Client struct {
 	Store   *store.Store
 	OSVBase string // overridable for tests
 	EPSSURL string
+	// OracleOVALBase serves com.oracle.elsa-ol<N>.xml.bz2 (overridable for tests).
+	OracleOVALBase string
+
+	ovalMu sync.Mutex
+	oval   map[string]*ovalIndex // by Oracle Linux major release
 }
 
 func New(st *store.Store) *Client {
-	return &Client{HTTP: &http.Client{Timeout: 60 * time.Second}, Store: st, OSVBase: osvBase, EPSSURL: epssURL}
+	return &Client{HTTP: &http.Client{Timeout: 60 * time.Second}, Store: st, OSVBase: osvBase, EPSSURL: epssURL, OracleOVALBase: oracleOVALBase}
 }
 
 func (c *Client) getJSON(ctx context.Context, method, u string, body any, out any) error {
@@ -242,11 +247,27 @@ type Evaluation struct {
 	Warnings []string
 }
 
-// Evaluate finds vulns fixed by each update ("fixed": affects the installed
-// version but not the candidate) and those still present after it ("open").
-// Advisory CVEs reported by the package manager (dnf updateinfo, Windows
-// Update) are added as "fixed". Network problems become warnings.
+// Host is what Evaluate needs to know about a scanned host.
+type Host struct {
+	Ecosystem string // OSV ecosystem, "" when OSV has no data
+	OSID      string // os-release ID
+	OSVersion string // os-release VERSION_ID
+	Packages  []collect.Package
+	Updates   []collect.Update
+}
+
+// Evaluate matches updates against OSV only; see EvaluateHost.
 func (c *Client) Evaluate(ctx context.Context, eco string, updates []collect.Update) *Evaluation {
+	return c.EvaluateHost(ctx, Host{Ecosystem: eco, Updates: updates})
+}
+
+// EvaluateHost finds vulns fixed by each update ("fixed": affects the
+// installed version but not the candidate) and those still present after it
+// ("open"). Advisory CVEs reported by the package manager (dnf updateinfo,
+// Windows Update) are added as "fixed". Oracle Linux hosts are also matched
+// against Oracle's OVAL errata feed. Network problems become warnings.
+func (c *Client) EvaluateHost(ctx context.Context, h Host) *Evaluation {
+	eco, updates := h.Ecosystem, h.Updates
 	ev := &Evaluation{Vulns: map[string]*store.Vuln{}}
 	seen := map[[2]string]bool{}
 	link := func(pkg, id, status string) {
@@ -311,12 +332,27 @@ func (c *Client) Evaluate(ctx context.Context, eco string, updates []collect.Upd
 			}
 		}
 	}
+	var oval *ovalIndex
+	if h.OSID == "ol" && c.OracleOVALBase != "" {
+		major, _, _ := strings.Cut(h.OSVersion, ".")
+		idx, err := c.oracleIndex(ctx, major)
+		if err != nil {
+			ev.Warnings = append(ev.Warnings, "Oracle OVAL feed: "+err.Error())
+		}
+		if idx != nil {
+			oval = idx
+			oracleLinks(idx, h.Packages, updates, link)
+		}
+	}
 
 	ids := map[string]bool{}
 	for _, l := range ev.Links {
 		ids[l.VulnID] = true
 	}
 	c.fetchDetails(ctx, ids, ev)
+	if oval != nil {
+		c.enrichOracle(ctx, oval, ev.Vulns)
+	}
 	var cves []string
 	for _, v := range ev.Vulns {
 		cves = append(cves, v.CVEs...)

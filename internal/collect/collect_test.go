@@ -213,3 +213,36 @@ func TestScanScriptRefresh(t *testing.T) {
 		t.Error("windows script")
 	}
 }
+
+func TestParseContainers(t *testing.T) {
+	id := "sha256:" + strings.Repeat("b", 64)
+	out := "@@SECTION family\napt\n@@SECTION containers\n" +
+		"c2\t/web\tnginx:1.27\t" + id + "\trunning\tsite\tweb\n" +
+		"c1\t/adhoc\tredis\t" + id + "\texited\t<no value>\t<no value>\n" +
+		"garbage line\n" +
+		"@@SECTION container_images\n" +
+		id + "\t[\"nginx:1.27\"]\t[\"nginx@sha256:cc\"]\tlinux/amd64\n" +
+		"@@SECTION end\n"
+	r := Parse(out)
+	if !r.Docker || r.ContainerError != "" || len(r.Containers) != 2 {
+		t.Fatalf("got %+v", r)
+	}
+	a := r.Containers[0]
+	if a.Name != "adhoc" || a.Project != "" || a.State != "exited" {
+		t.Errorf("adhoc: %+v", a)
+	}
+	if w := r.Containers[1]; w.Name != "web" || w.ImageRef != "nginx:1.27" || w.Project != "site" || w.Service != "web" {
+		t.Errorf("web: %+v", w)
+	}
+	if len(r.Images) != 1 || r.Images[0].RepoDigests[0] != "nginx@sha256:cc" || r.Images[0].Platform != "linux/amd64" {
+		t.Errorf("images: %+v", r.Images)
+	}
+
+	r = Parse("@@SECTION containers\n@@ERR podman is not supported yet\n@@SECTION end\n")
+	if !r.Docker || r.ContainerError != "podman is not supported yet" {
+		t.Errorf("err: %+v", r)
+	}
+	if r := Parse("@@SECTION end\n"); r.Docker {
+		t.Error("no containers section should not mean docker")
+	}
+}

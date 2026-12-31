@@ -22,6 +22,7 @@ type Config struct {
 	SSHKnownHosts  string
 	AdminPassword  string
 	LLMAPIKey      string
+	TrivyBin       string
 	ScanInterval   time.Duration
 	Workers        int
 }
@@ -47,6 +48,7 @@ func Load() (*Config, error) {
 		SSHKnownHosts:  env("LABRAT_SSH_KNOWN_HOSTS", ""),
 		AdminPassword:  env("LABRAT_ADMIN_PASSWORD", ""),
 		LLMAPIKey:      env("LABRAT_LLM_API_KEY", ""),
+		TrivyBin:       env("LABRAT_TRIVY", "trivy"),
 	}
 	var err error
 	if c.PVEInsecure, err = strconv.ParseBool(env("LABRAT_PVE_INSECURE", "false")); err != nil {
@@ -66,6 +68,9 @@ func Load() (*Config, error) {
 
 // DBPath is the SQLite database location.
 func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "labrat.db") }
+
+// TrivyCacheDir holds trivy's vulnerability database (about 2 GB).
+func (c *Config) TrivyCacheDir() string { return filepath.Join(c.DataDir, "trivy") }
 
 // PVEConfigured reports whether Proxmox credentials are present.
 func (c *Config) PVEConfigured() bool {

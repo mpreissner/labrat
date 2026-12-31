@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/mpreissner/labrat/internal/config"
+	"github.com/mpreissner/labrat/internal/containers"
 	"github.com/mpreissner/labrat/internal/patch"
 	"github.com/mpreissner/labrat/internal/pve"
 	"github.com/mpreissner/labrat/internal/remote"
@@ -82,6 +83,8 @@ func run() error {
 
 	runner := patch.New(st, client, rr, vuln.New(st))
 	runner.LLMKeyEnv = cfg.LLMAPIKey
+	runner.Trivy = &containers.Matcher{Bin: cfg.TrivyBin, CacheDir: cfg.TrivyCacheDir()}
+	runner.Registry = containers.NewChecker()
 	runner.Start(ctx, cfg.Workers)
 	go runner.Schedule(ctx, cfg.ScanInterval)
 

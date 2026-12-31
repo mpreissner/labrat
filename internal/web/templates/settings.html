@@ -49,6 +49,23 @@
 </section>
 
 <section class="card">
+  <h2>Containers</h2>
+  <p class="muted">On hosts where Docker runs, scans list the containers and check each image's registry for a newer build under the same tag. With CVE matching on, the host builds an SBOM of each image with the trivy container (pulled once per host) and labrat matches it against trivy's vulnerability database (about 2 GB, downloaded to the data volume on first use).</p>
+  {{if not .TrivyOK}}<div class="flash err">trivy is not available in labrat, so images can be discovered but not matched. Set <code>LABRAT_TRIVY</code> or use the Docker image.</div>{{end}}
+  <form method="post" action="/settings/containers" class="stack">
+    <label>Container scanning
+      <select name="mode">
+        <option value="full" {{if eq .CMode "full"}}selected{{end}}>Discover, check for newer images and match CVEs</option>
+        <option value="discover" {{if eq .CMode "discover"}}selected{{end}}>Discover and check for newer images only</option>
+        <option value="off" {{if eq .CMode "off"}}selected{{end}}>Off</option>
+      </select>
+    </label>
+    <label>Trivy image run on hosts<input name="trivy_image" value="{{.TrivyImg}}" placeholder="{{.TrivyDef}}"></label>
+    <button class="primary">Save</button>
+  </form>
+</section>
+
+<section class="card">
   <h2>Vulnerability data</h2>
   <p>CISA KEV catalog: {{.KEVCount}} entries (refreshed daily). CVE data comes from OSV.dev and EPSS from FIRST.org.</p>
   <form method="post" action="/settings/kev" class="inline"><button>Refresh KEV now</button></form>

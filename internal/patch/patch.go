@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/mpreissner/labrat/internal/collect"
+	"github.com/mpreissner/labrat/internal/containers"
 	"github.com/mpreissner/labrat/internal/llm"
 	"github.com/mpreissner/labrat/internal/pve"
 	"github.com/mpreissner/labrat/internal/remote"
@@ -57,6 +58,10 @@ type Runner struct {
 	PVE    *pve.Client
 	Remote *remote.Runner
 	Vuln   *vuln.Client
+	// Trivy matches container image SBOMs; Registry checks for newer images.
+	// Either may be nil, which skips that part of container scanning.
+	Trivy    *containers.Matcher
+	Registry *containers.Checker
 	// LLMKeyEnv is the API key from the environment, used when the
 	// llm_api_key setting is empty.
 	LLMKeyEnv string
@@ -352,6 +357,7 @@ func (r *Runner) scanInto(ctx context.Context, jobID, scanID int64, h *store.Hos
 		sr.Status = "unsupported"
 		sr.Error = "no supported package manager found (apk, apt, dnf/yum, Windows Update)"
 		r.logf(ctx, jobID, "platform %q is unsupported; marking host unsupported", sr.Platform)
+		sr.Warnings = append(sr.Warnings, r.scanContainers(ctx, jobID, scanID, t, cr)...)
 		return cr, r.Store.FinishScan(ctx, sr)
 	}
 	r.logf(ctx, jobID, "%s: %d packages installed, %d updates pending", sr.OSName, len(cr.Packages), len(cr.Updates))
@@ -419,6 +425,7 @@ func (r *Runner) scanInto(ctx context.Context, jobID, scanID int64, h *store.Hos
 	if len(cr.Updates) == 0 {
 		sr.RiskBand = "none"
 	}
+	sr.Warnings = append(sr.Warnings, r.scanContainers(ctx, jobID, scanID, t, cr)...)
 	sr.Status = "ok"
 	if err := r.Store.FinishScan(ctx, sr); err != nil {
 		return nil, err

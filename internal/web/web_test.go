@@ -76,6 +76,24 @@ func seed(t *testing.T, st *store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	img := "sha256:" + strings.Repeat("a", 64)
+	if err := st.PutImages(ctx, []store.ContainerImage{{ID: img, RepoTags: []string{"nginx:1.27"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetImageSBOM(ctx, img, []byte("gz"), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetImageMatch(ctx, img, "debian 12.8", []store.ImageVuln{
+		{VulnID: "CVE-2026-0001", Pkg: "libssl3", PkgType: "debian", Installed: "3.0.1", Fixed: "3.0.2", Severity: "critical", CVSSScore: 9.8, Title: "ssl <hole>"},
+		{VulnID: "CVE-2026-0001", Pkg: "openssl", PkgType: "debian", Installed: "3.0.1", Fixed: "3.0.2", Severity: "critical", CVSSScore: 9.8},
+		{VulnID: "CVE-2026-0002", Pkg: "zlib1g", PkgType: "debian", Installed: "1.2", Severity: "low"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutContainers(ctx, id, []store.Container{{ID: "c1", Name: "proxy", ImageRef: "nginx:1.27", ImageID: img, State: "running",
+		Project: "edge", Service: "proxy", UpdateStatus: "outdated", UpdateDetail: "registry has a newer nginx:1.27"}}); err != nil {
+		t.Fatal(err)
+	}
 	b, _ := json.Marshal(llm.Review{Risk: "medium", Summary: "ok", Concerns: []string{"c"}, Recommendations: []string{"r"}, Model: "m", CreatedAt: time.Now().Unix()})
 	_ = st.SetLLMReview(ctx, id, string(b))
 	jid, _ := st.CreateJob(ctx, "qemu/101", "apply", patch.Options{Reboot: "never"})
@@ -116,7 +134,7 @@ func get(t *testing.T, c *http.Client, url string) (int, string) {
 }
 
 func TestAuthAndPages(t *testing.T) {
-	ts, _, c := newTestServer(t)
+	ts, st, c := newTestServer(t)
 
 	if code, _ := get(t, c, ts.URL+"/"); code != http.StatusSeeOther {
 		t.Fatalf("unauthenticated / = %d, want 303", code)
@@ -132,14 +150,15 @@ func TestAuthAndPages(t *testing.T) {
 	}
 
 	pages := map[string][]string{
-		"/":                   {"web01", "pve1", "appliance"},
-		"/hosts/qemu/101":     {"openssl", "CVE-2026-0001", "openssl &lt;bug&gt;", "foo.service", "Debian 13"},
+		"/": {"web01", "pve1", "appliance"},
+		"/hosts/qemu/101": {"openssl", "CVE-2026-0001", "openssl &lt;bug&gt;", "foo.service", "Debian 13",
+			"proxy", "edge / proxy", "newer image", "1 critical", "1 low", "1 of 2 fixed upstream", "ssl &lt;hole&gt;", "libssl3", "debian 12.8"},
 		"/hosts/node/pve1":    {"pve1"},
 		"/hosts/lxc/200":      {"appliance"},
 		"/jobs":               {"web01"},
 		"/jobs/1":             {"hello &lt;world&gt;", "degraded"},
 		"/jobs/1/log":         {"hello"},
-		"/settings":           {"ssh-ed25519"},
+		"/settings":           {"ssh-ed25519", "Container scanning", "mirror.gcr.io/aquasec/trivy"},
 		"/fragments/active":   nil,
 		"/static/app.css":     nil,
 		"/static/htmx.min.js": nil,
@@ -161,6 +180,14 @@ func TestAuthAndPages(t *testing.T) {
 	}
 	if r := post(t, c, ts, "/hosts/qemu/101/exclude", nil, "https://evil.example"); r.StatusCode != http.StatusForbidden {
 		t.Errorf("cross-origin action = %d, want 403", r.StatusCode)
+	}
+	post(t, c, ts, "/settings/containers", url.Values{"mode": {"discover"}, "trivy_image": {"$(id)"}}, ts.URL)
+	if v := st.Setting(context.Background(), "trivy_image"); v != "" {
+		t.Errorf("invalid trivy image saved: %q", v)
+	}
+	post(t, c, ts, "/settings/containers", url.Values{"mode": {"discover"}, "trivy_image": {"registry.lan/trivy:0.77.0"}}, ts.URL)
+	if m, v := st.Setting(context.Background(), "containers"), st.Setting(context.Background(), "trivy_image"); m != "discover" || v != "registry.lan/trivy:0.77.0" {
+		t.Errorf("container settings = %q, %q", m, v)
 	}
 	if r := post(t, c, ts, "/hosts/qemu/101/exclude", nil, ts.URL); r.StatusCode != http.StatusSeeOther {
 		t.Errorf("exclude = %d, want 303", r.StatusCode)

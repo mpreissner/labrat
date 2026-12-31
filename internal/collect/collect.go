@@ -4,6 +4,7 @@ package collect
 
 import (
 	_ "embed"
+	"encoding/json"
 	"regexp"
 	"sort"
 	"strconv"
@@ -79,6 +80,31 @@ type Result struct {
 	Services       []string
 	RefreshLog     string
 	Complete       bool
+
+	// Docker is set when the host runs (or has) a container engine.
+	Docker         bool
+	Containers     []Container
+	Images         []Image
+	ContainerError string
+}
+
+// Container is one container on a Docker host.
+type Container struct {
+	ID       string
+	Name     string
+	ImageRef string // what the container was created from, e.g. nginx:1.27
+	ImageID  string // sha256:…
+	State    string // running | exited | …
+	Project  string // compose project
+	Service  string // compose service
+}
+
+// Image is one image used by a container.
+type Image struct {
+	ID          string
+	RepoTags    []string
+	RepoDigests []string
+	Platform    string
 }
 
 func (r *Result) OSID() string        { return r.OS["ID"] }
@@ -212,6 +238,11 @@ func Parse(out string) *Result {
 			r.RebootRequired = true
 		}
 	}
+	if lines, ok := secs["containers"]; ok {
+		r.Docker = true
+		r.Containers, r.ContainerError = ParseContainers(lines)
+		r.Images = ParseImages(secs["container_images"])
+	}
 	r.FailedServices = cleanList(secs["failed"])
 	r.Services = cleanList(secs["services"])
 	for _, l := range secs["inuse"] {
@@ -225,6 +256,56 @@ func Parse(out string) *Result {
 		r.InUse[l] = true
 	}
 	return r
+}
+
+// ParseContainers parses the tab-separated `docker inspect` lines. An @@ERR
+// line becomes the error text.
+func ParseContainers(lines []string) ([]Container, string) {
+	var out []Container
+	var errs []string
+	for _, l := range lines {
+		if e, ok := strings.CutPrefix(l, "@@ERR "); ok {
+			errs = append(errs, strings.TrimSpace(e))
+			continue
+		}
+		f := strings.Split(strings.TrimRight(l, "\r"), "\t")
+		if len(f) < 5 || !strings.HasPrefix(f[3], "sha256:") {
+			continue
+		}
+		for len(f) < 7 {
+			f = append(f, "")
+		}
+		for i := range f {
+			if f[i] == "<no value>" {
+				f[i] = ""
+			}
+		}
+		out = append(out, Container{
+			ID: f[0], Name: strings.TrimPrefix(f[1], "/"), ImageRef: f[2], ImageID: f[3],
+			State: f[4], Project: f[5], Service: f[6],
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, strings.Join(errs, "; ")
+}
+
+// ParseImages parses the tab-separated `docker image inspect` lines.
+func ParseImages(lines []string) []Image {
+	var out []Image
+	for _, l := range lines {
+		f := strings.Split(strings.TrimRight(l, "\r"), "\t")
+		if len(f) < 3 || !strings.HasPrefix(f[0], "sha256:") {
+			continue
+		}
+		im := Image{ID: f[0]}
+		_ = json.Unmarshal([]byte(f[1]), &im.RepoTags)
+		_ = json.Unmarshal([]byte(f[2]), &im.RepoDigests)
+		if len(f) > 3 {
+			im.Platform = f[3]
+		}
+		out = append(out, im)
+	}
+	return out
 }
 
 func firstNonEmpty(lines []string) string {

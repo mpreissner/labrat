@@ -10,6 +10,8 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}"
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/labrat /labrat
+# trivy matches container image SBOMs (static binary; its DB downloads to /data/trivy on first use)
+COPY --from=mirror.gcr.io/aquasec/trivy:0.77.0 /usr/local/bin/trivy /usr/local/bin/trivy
 COPY --from=build --chown=65532:65532 /out/data /data
 ENV LABRAT_DATA=/data LABRAT_LISTEN=:8080
 VOLUME /data

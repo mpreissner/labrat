@@ -34,6 +34,9 @@ For each in-scope host it:
    - optionally reboots;
    - runs a post-patch health scan that flags newly failed services;
    - lets you roll back to the snapshot in one click.
+5. **Checks Docker containers** on hosts where Docker runs: it lists the containers, flags images whose
+   registry now has a newer build under the same tag, and reports the CVEs in each image (see
+   [Containers](#containers)).
 
 Supported platforms are Alpine, Debian/Ubuntu (Proxmox nodes included), RHEL/Rocky/Alma/Fedora and
 Windows. Virtual appliances are kept out of scope: tag them `labrat-ignore` in Proxmox, or exclude
@@ -134,10 +137,12 @@ The first connection to each node trusts and records its host key. You can inste
 | `LABRAT_SSH_KNOWN_HOSTS` | | Pinned host keys; otherwise trust on first use |
 | `LABRAT_ADMIN_PASSWORD` | | Sets the admin password at startup |
 | `LABRAT_LLM_API_KEY` | | Key for the Anthropic LLM provider |
+| `LABRAT_TRIVY` | `trivy` | trivy binary used to match container image SBOMs (included in the Docker image) |
 | `LABRAT_SCAN_INTERVAL` | `6h` | How often each host is rescanned (checked hourly, so a restart only scans hosts that are due); `0` disables scheduled scans |
 | `LABRAT_WORKERS` | `4` | Concurrent jobs |
 
-Other settings live in the UI: the LLM provider, snapshots kept per guest, the API token and the password.
+Other settings live in the UI: the LLM provider, container scanning, snapshots kept per guest, the API
+token and the password.
 
 ## Patching workflow
 
@@ -183,6 +188,32 @@ that don't support it. `<think>` blocks from reasoning models are ignored.
 Each review sends the host name, OS, tags, pending package names and versions, and vulnerability IDs
 to the provider. It sends no credentials or file contents.
 
+## Containers
+
+Every scan of a Linux host looks for Docker. If its daemon answers, labrat records each container
+(running or stopped) with its image, state and Compose project. Podman is detected but not yet supported.
+Choose what happens next under **Settings → Containers**:
+
+- **Newer image check** (both modes): labrat asks the image's registry for the digest its tag points to
+  now and compares it with the digests of the image the container runs. The image is **current** or has a
+  **newer image**. It is **pinned** when the container was started from a digest and **local** when the
+  image was never pulled from a registry. It is **unknown** when the registry can't be reached or needs
+  credentials. Docker Hub, GHCR, Quay, lscr.io and other registries that allow anonymous pulls work.
+  Answers are cached for 6 hours.
+- **CVE matching** (full mode, the default): the host builds a CycloneDX SBOM of each image with the
+  trivy container (`mirror.gcr.io/aquasec/trivy:0.77.0` unless you set another image), which it pulls
+  once. Only the SBOM, gzipped, comes back to labrat. labrat matches it with its own copy of trivy, so the
+  vulnerability database lives in one place. Images are shared across hosts by image ID, so each image
+  gets one SBOM. labrat builds at most 10 new SBOMs per host scan, and retries a failed one after a day.
+  Images are re-matched at most hourly as the database updates. For images that bundle Java archives,
+  the SBOM skips the jar files when trivy can't fetch its Java index, and the host page says so.
+
+Container problems never fail a scan; they show as scan warnings. trivy's database (about 2 GB) downloads
+to `$LABRAT_DATA/trivy` on first use. Building an SBOM needs the Docker socket on the host, which
+`pct exec` and the guest agent run as root.
+
+Updating containers is not supported yet.
+
 ## API
 
 Generate a token under **Settings → API token**, then:
@@ -211,8 +242,10 @@ An apply that skips the snapshot needs both `"no_snapshot": true` and `"ack_no_s
   script or style.
 - The API token is stored hashed and shown only once.
 - labrat's own outbound traffic goes to the Proxmox API, the nodes over SSH, OSV.dev, CISA (KEV),
-  FIRST (EPSS), linux.oracle.com (OVAL, only when Oracle Linux hosts are scanned) and, if you configure it, your LLM provider. Guests themselves still reach their own
-  package mirrors.
+  FIRST (EPSS), linux.oracle.com (OVAL, only when Oracle Linux hosts are scanned), container registries
+  (manifest digests only, when Docker hosts are scanned), trivy's database on `mirror.gcr.io` (in full
+  container mode) and, if you configure it, your LLM provider. Guests themselves still reach their own
+  package mirrors, and Docker hosts pull the trivy image.
 
 ## Development
 

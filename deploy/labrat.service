@@ -1,0 +1,33 @@
+[Unit]
+Description=labrat - Proxmox lab patch and vulnerability manager
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=labrat
+Group=labrat
+EnvironmentFile=/etc/labrat/labrat.env
+Environment=LABRAT_DATA=/var/lib/labrat
+ExecStart=/usr/local/bin/labrat
+Restart=on-failure
+RestartSec=5
+StateDirectory=labrat
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

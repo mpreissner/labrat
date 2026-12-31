@@ -1,0 +1,73 @@
+{{define "content"}}
+<h1>Settings</h1>
+
+<section class="card">
+  <h2>Proxmox</h2>
+  {{with .PVEVersion}}<p>Connected: Proxmox VE {{.}}</p>{{end}}
+  {{with .PVEErr}}<div class="flash err">API error: {{.}}</div>{{end}}
+  {{if not (or .PVEVersion .PVEErr)}}<p class="muted">Not configured; set the <code>LABRAT_PVE_*</code> environment variables.</p>{{end}}
+  <h3>SSH key for nodes and containers</h3>
+  <p>LXC guests are reached with <code>pct exec</code> over SSH to their node, and nodes are scanned over SSH. Add this key to <code>/root/.ssh/authorized_keys</code> on every node (on a cluster, <code>/etc/pve/priv/authorized_keys</code> covers all nodes).</p>
+  <pre class="copy">{{.PublicKey}}</pre>
+  <form method="post" action="/settings/forget-key" class="row">
+    <label>Forget a node's stored host key (after reinstalling it)<input name="addr" placeholder="10.0.0.2:22"></label>
+    <button>Forget</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>LLM review</h2>
+  <p class="muted">Optional second opinion on patch risk. It only advises and never starts jobs. The prompt contains host names, package lists and running services.</p>
+  <form method="post" action="/settings/llm" class="stack">
+    <label>Provider
+      <select name="provider">
+        <option value="none" {{if or (eq .Provider "") (eq .Provider "none")}}selected{{end}}>Off</option>
+        <option value="anthropic" {{if eq .Provider "anthropic"}}selected{{end}}>Anthropic (Claude)</option>
+        <option value="openai" {{if eq .Provider "openai"}}selected{{end}}>OpenAI-compatible (Ollama, llama.cpp, vLLM, LM Studio…)</option>
+      </select>
+    </label>
+    <label>Model<input name="model" value="{{.Model}}" placeholder="claude-opus-5-6 for Anthropic; e.g. qwen3:32b for a local server"></label>
+    <label>Base URL<input name="base_url" value="{{.BaseURL}}" placeholder="http://ollama:11434/v1 (required for OpenAI-compatible)"></label>
+    <label>Effort (Anthropic)
+      <select name="effort">
+        {{range $e := (split "|low|medium|high|xhigh|max")}}<option value="{{$e}}" {{if eq $e $.Effort}}selected{{end}}>{{or $e "default (medium)"}}</option>{{end}}
+      </select>
+    </label>
+    <label>API key<input type="password" name="api_key" autocomplete="off" placeholder="{{if .KeySet}}stored; leave empty to keep{{else if .EnvKey}}using LABRAT_LLM_API_KEY{{else}}not set{{end}}"></label>
+    {{if .KeySet}}<label class="check"><input type="checkbox" name="clear_key" value="1"> remove stored key</label>{{end}}
+    <label class="check"><input type="checkbox" name="auto" value="1" {{if .Auto}}checked{{end}}> review automatically after each scan with pending updates</label>
+    <button class="primary">Save</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Snapshots</h2>
+  <form method="post" action="/settings/general" class="row">
+    <label>labrat snapshots to keep per guest<input type="number" name="snapshot_keep" min="1" max="20" value="{{.Keep}}"></label>
+    <button>Save</button>
+  </form>
+</section>
+
+<section class="card">
+  <h2>Vulnerability data</h2>
+  <p>CISA KEV catalog: {{.KEVCount}} entries (refreshed daily). CVE data comes from OSV.dev and EPSS from FIRST.org.</p>
+  <form method="post" action="/settings/kev" class="inline"><button>Refresh KEV now</button></form>
+</section>
+
+<section class="card">
+  <h2>API token</h2>
+  <p>{{if .TokenSet}}A token is set.{{else}}No token. The JSON API under <code>/api/v1</code> also accepts a signed-in browser session.{{end}}</p>
+  <form method="post" action="/settings/token" class="inline" {{if .TokenSet}}data-confirm="Replace the existing token?"{{end}}><button>{{if .TokenSet}}Regenerate{{else}}Generate{{end}} token</button></form>
+  {{if .TokenSet}}<form method="post" action="/settings/token" class="inline"><input type="hidden" name="revoke" value="1"><button class="danger">Revoke</button></form>{{end}}
+</section>
+
+<section class="card">
+  <h2>Admin password</h2>
+  <form method="post" action="/settings/password" class="stack">
+    <label>Current<input type="password" name="current" autocomplete="current-password" required></label>
+    <label>New (10+ characters)<input type="password" name="new" autocomplete="new-password" minlength="10" required></label>
+    <label>Repeat new<input type="password" name="confirm" autocomplete="new-password" minlength="10" required></label>
+    <button>Change password</button>
+  </form>
+</section>
+{{end}}

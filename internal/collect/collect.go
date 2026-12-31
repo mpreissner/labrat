@@ -27,6 +27,25 @@ var scanPS1 string
 //go:embed scripts/apply.ps1
 var applyPS1 string
 
+//go:embed scripts/failed.sh
+var failedSH string
+
+//go:embed scripts/failed.ps1
+var failedPS1 string
+
+// failedMarker in a collector is replaced by the failed-services script, so
+// the baseline, the health check and the settle check agree on what counts
+// as failed.
+const failedMarker = "#@@FAILED@@\n"
+
+func init() {
+	if !strings.Contains(scanSH, failedMarker) || !strings.Contains(scanPS1, failedMarker) {
+		panic("collect: scan script lacks the failed-services marker")
+	}
+	scanSH = strings.Replace(scanSH, failedMarker, failedSH, 1)
+	scanPS1 = strings.Replace(scanPS1, failedMarker, failedPS1, 1)
+}
+
 // ScanScript returns the collector for a Linux host or Windows guest.
 func ScanScript(windows, refresh bool) string {
 	if windows {
@@ -50,6 +69,20 @@ func ApplyScript(windows bool) string {
 // WaitScript waits up to ten minutes for a running package manager to exit,
 // and exits non-zero if one is still running.
 func WaitScript() string { return waitSH }
+
+// FailedScript prints the failed services, one per line, as the collector's
+// failed section does. Parse its output with ParseFailed.
+func FailedScript(windows bool) string {
+	if windows {
+		return "$ErrorActionPreference = 'Stop'\n" + failedPS1
+	}
+	return failedSH
+}
+
+// ParseFailed parses FailedScript output.
+func ParseFailed(out string) []string {
+	return cleanList(strings.Split(strings.ReplaceAll(out, "\r", ""), "\n"))
+}
 
 type Package struct {
 	Name    string

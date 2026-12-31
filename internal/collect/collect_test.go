@@ -277,3 +277,27 @@ func TestExitCodes(t *testing.T) {
 		t.Errorf("DescribeExit(143) = %q", got)
 	}
 }
+
+// The collectors and the settle check share one failed-services script.
+func TestFailedScriptShared(t *testing.T) {
+	for _, win := range []bool{false, true} {
+		scan := ScanScript(win, false)
+		if strings.Contains(scan, "@@FAILED@@") {
+			t.Fatalf("windows=%v: marker not replaced", win)
+		}
+		body := failedSH
+		if win {
+			body = failedPS1
+		}
+		if !strings.Contains(scan, body) || !strings.Contains(FailedScript(win), body) {
+			t.Fatalf("windows=%v: failed-services script not shared", win)
+		}
+	}
+	if !strings.Contains(failedPS1, "TriggerInfo") || !strings.Contains(failedPS1, "ExitCode<>0") {
+		t.Fatal("windows check should skip trigger-start and cleanly stopped services")
+	}
+	got := ParseFailed("W32Time\r\nCDPSvc\r\n\r\n")
+	if strings.Join(got, ",") != "CDPSvc,W32Time" {
+		t.Fatalf("ParseFailed = %v", got)
+	}
+}

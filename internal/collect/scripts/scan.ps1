@@ -26,7 +26,7 @@ Sec 'reboot'
 if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { 'yes' }
 elseif (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { 'yes' }
 Sec 'failed'
-Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State<>'Running'" | ForEach-Object { $_.Name }
+#@@FAILED@@
 Sec 'services'
 Get-CimInstance Win32_Service -Filter "State='Running'" | ForEach-Object { $_.Name }
 Sec 'end'

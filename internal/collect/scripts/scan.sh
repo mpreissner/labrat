@@ -85,11 +85,7 @@ elif [ "$fam" = dnf ] && command -v needs-restarting >/dev/null 2>&1; then
 fi
 
 sec failed
-if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
-  systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}'
-elif command -v rc-status >/dev/null 2>&1; then
-  rc-status --crashed 2>/dev/null
-fi
+#@@FAILED@@
 
 sec inuse
 files=$( { for p in /proc/[0-9]*; do

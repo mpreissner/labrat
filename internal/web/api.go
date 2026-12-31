@@ -55,6 +55,7 @@ func (s *Server) apiHost(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"host": d.Host, "in_scope": d.Host.InScope(), "updates": d.Updates, "vulns": d.Vulns,
 		"jobs": d.Jobs, "review": d.Review, "last_error": d.LastError,
+		"containers": d.Containers, "image_vulns": d.ImageVulns,
 	})
 }
 

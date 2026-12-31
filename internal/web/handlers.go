@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mpreissner/labrat/internal/containers"
 	"github.com/mpreissner/labrat/internal/llm"
 	"github.com/mpreissner/labrat/internal/patch"
 	"github.com/mpreissner/labrat/internal/pve"
@@ -195,7 +196,14 @@ type hostDetail struct {
 	Jobs      []*store.Job
 	Review    *llm.Review
 	LastError *store.Scan
+	// Containers seen by the latest scan; ImageVulns holds the worst
+	// findings per image ID (at most maxImageVulns), ImageVulnMore the rest's count.
+	Containers    []store.Container
+	ImageVulns    map[string][]store.ImageVuln
+	ImageVulnMore map[string]int
 }
+
+const maxImageVulns = 200
 
 func (s *Server) loadHost(ctx context.Context, id string) (*hostDetail, error) {
 	h, err := s.Store.Host(ctx, id)
@@ -209,6 +217,24 @@ func (s *Server) loadHost(ctx context.Context, id string) (*hostDetail, error) {
 		}
 		if d.Vulns, err = s.Store.ScanVulns(ctx, h.Scan.ID); err != nil {
 			return nil, err
+		}
+		if d.Containers, err = s.Store.Containers(ctx, h.Scan.ID); err != nil {
+			return nil, err
+		}
+		d.ImageVulns, d.ImageVulnMore = map[string][]store.ImageVuln{}, map[string]int{}
+		for _, c := range d.Containers {
+			if _, ok := d.ImageVulns[c.ImageID]; ok || !c.Scanned {
+				continue
+			}
+			vs, err := s.Store.ImageVulns(ctx, c.ImageID)
+			if err != nil {
+				return nil, err
+			}
+			if len(vs) > maxImageVulns {
+				d.ImageVulnMore[c.ImageID] = len(vs) - maxImageVulns
+				vs = vs[:maxImageVulns]
+			}
+			d.ImageVulns[c.ImageID] = vs
 		}
 		if h.Scan.LLMReview != "" {
 			var rv llm.Review
@@ -381,6 +407,10 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		"EnvKey":    s.Runner.LLMKeyEnv != "",
 		"Keep":      s.Store.Setting(ctx, "snapshot_keep"),
 		"TokenSet":  s.Store.Setting(ctx, "api_token_hash") != "",
+		"CMode":     s.Runner.ContainerMode(ctx),
+		"TrivyImg":  s.Store.Setting(ctx, "trivy_image"),
+		"TrivyDef":  containers.DefaultTrivyImage,
+		"TrivyOK":   s.Runner.Trivy != nil && s.Runner.Trivy.Available(),
 	}
 	if data["Keep"] == "" {
 		data["Keep"] = "2"
@@ -448,6 +478,19 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 			err = errors.New("snapshots to keep must be between 1 and 20")
 		} else {
 			err = set("snapshot_keep", strconv.Itoa(n))
+		}
+	case "containers":
+		mode := r.FormValue("mode")
+		img := strings.TrimSpace(r.FormValue("trivy_image"))
+		switch {
+		case mode != patch.ContainersFull && mode != patch.ContainersDiscover && mode != patch.ContainersOff:
+			err = errors.New("unknown container scanning mode")
+		case img != "" && !containers.ValidTrivyImage(img):
+			err = errors.New("trivy image must be an image reference such as " + containers.DefaultTrivyImage)
+		default:
+			if err = set("containers", mode); err == nil {
+				err = set("trivy_image", img)
+			}
 		}
 	case "password":
 		if !CheckAdminPassword(ctx, s.Store, r.FormValue("current")) {

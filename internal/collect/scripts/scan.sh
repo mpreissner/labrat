@@ -107,4 +107,25 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
 elif command -v rc-status >/dev/null 2>&1; then
   rc-status -s 2>/dev/null | awk '/started/ {print $1}'
 fi
+
+# Containers: docker only for now. Errors go on @@ERR lines.
+if command -v docker >/dev/null 2>&1; then
+  sec containers
+  if docker info >/dev/null 2>&1; then
+    ids=$(docker ps -aq --no-trunc 2>/dev/null)
+    if [ -n "$ids" ]; then
+      docker inspect --format "$(printf '{{.Id}}\t{{.Name}}\t{{.Config.Image}}\t{{.Image}}\t{{.State.Status}}\t{{index .Config.Labels "com.docker.compose.project"}}\t{{index .Config.Labels "com.docker.compose.service"}}')" $ids 2>/dev/null
+    fi
+    sec container_images
+    if [ -n "$ids" ]; then
+      imgs=$(docker inspect --format '{{.Image}}' $ids 2>/dev/null | sort -u)
+      [ -n "$imgs" ] && docker image inspect --format "$(printf '{{.Id}}\t{{json .RepoTags}}\t{{json .RepoDigests}}\t{{.Os}}/{{.Architecture}}')" $imgs 2>/dev/null
+    fi
+  else
+    echo "@@ERR docker is installed but its daemon is not reachable"
+  fi
+elif command -v podman >/dev/null 2>&1; then
+  sec containers
+  echo "@@ERR podman is not supported yet"
+fi
 sec end

@@ -118,6 +118,42 @@
 </table>
 {{end}}
 
+{{if .D.Containers}}
+<h2>Containers ({{len .D.Containers}})</h2>
+<table class="grid">
+<thead><tr><th>Container</th><th>Image</th><th>State</th><th>Image update</th><th>CVEs</th></tr></thead>
+<tbody>
+{{range .D.Containers}}<tr>
+  <td data-l="Container">{{.Name}}{{if .Project}}<div class="muted small">{{.Project}}{{with .Service}} / {{.}}{{end}}</div>{{end}}</td>
+  <td data-l="Image" class="wrap small">{{.ImageRef}}{{with .ImageOS}}<div class="muted">{{.}}</div>{{end}}</td>
+  <td data-l="State">{{if eq .State "running"}}<span class="badge st-ok">running</span>{{else}}<span class="badge">{{.State}}</span>{{end}}</td>
+  <td data-l="Image update">{{if eq .UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq .UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{.UpdateStatus}}</span>{{end}}{{with .UpdateDetail}}<div class="muted small wrap">{{.}}</div>{{end}}</td>
+  <td data-l="CVEs">{{if .Scanned}}{{if .VulnTotal}}{{with index .Counts "critical"}}<span class="badge sev-critical">{{.}} critical</span> {{end}}{{with index .Counts "high"}}<span class="badge sev-high">{{.}} high</span> {{end}}{{with index .Counts "medium"}}<span class="badge sev-medium">{{.}} medium</span> {{end}}{{with index .Counts "low"}}<span class="badge sev-low">{{.}} low</span> {{end}}{{if .KEV}}<span class="badge sev-critical">{{.KEV}} KEV</span>{{end}}<div class="muted small">{{.Fixable}} of {{.VulnTotal}} fixed upstream{{if .MaxCVSS}}; max CVSS {{f1 .MaxCVSS}}{{end}}</div>{{else}}<span class="badge st-ok">none known</span>{{end}}{{else if .ScanError}}<span class="badge st-failed">not scanned</span><div class="muted small wrap">{{.ScanError}}</div>{{else}}<span class="muted">pending</span>{{end}}{{with .SBOMNote}}<div class="muted small">{{.}}</div>{{end}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{range $id, $vs := .D.ImageVulns}}{{if $vs}}
+<details class="card">
+  <summary>{{range $.D.Containers}}{{if eq .ImageID $id}}{{.ImageRef}} {{break}}{{end}}{{end}}: {{len $vs}} findings{{with index $.D.ImageVulnMore $id}} (and {{.}} more){{end}}</summary>
+  <table class="grid">
+  <thead><tr><th>ID</th><th>Severity</th><th>KEV</th><th>EPSS</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>Title</th></tr></thead>
+  <tbody>
+  {{range $vs}}<tr>
+    <td data-l="ID">{{if .URL}}<a href="{{.URL}}" rel="noopener noreferrer" target="_blank">{{.VulnID}}</a>{{else}}{{.VulnID}}{{end}}</td>
+    <td data-l="Severity"><span class="badge sev-{{if eq .Severity "unknown"}}low{{else}}{{.Severity}}{{end}}">{{.Severity}}{{if .CVSSScore}} {{f1 .CVSSScore}}{{end}}</span></td>
+    <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">KEV</span>{{end}}</td>
+    <td data-l="EPSS">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
+    <td data-l="Package" class="wrap small">{{.Pkg}}{{with .PkgType}} <span class="muted">({{.}})</span>{{end}}</td>
+    <td data-l="Installed" class="small">{{.Installed}}</td>
+    <td data-l="Fixed in" class="small">{{or .Fixed "—"}}</td>
+    <td data-l="Title" class="wrap small">{{.Title}}</td>
+  </tr>{{end}}
+  </tbody>
+  </table>
+</details>
+{{end}}{{end}}
+{{end}}
+
 {{if .D.Jobs}}
 <h2>Recent jobs</h2>
 <table class="grid">

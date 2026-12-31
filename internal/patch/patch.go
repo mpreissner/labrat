@@ -360,6 +360,12 @@ func (r *Runner) scanInto(ctx context.Context, jobID, scanID int64, h *store.Hos
 		sr.Warnings = append(sr.Warnings, r.scanContainers(ctx, jobID, scanID, t, cr)...)
 		return cr, r.Store.FinishScan(ctx, sr)
 	}
+	if cr.UpdateError != "" {
+		// An empty update list from a crashed package manager is not "fully
+		// patched"; fail the scan so the last good result stays in place.
+		return nil, errors.New(cr.UpdateError)
+	}
+	sr.Warnings = append(sr.Warnings, cr.Warnings...)
 	r.logf(ctx, jobID, "%s: %d packages installed, %d updates pending", sr.OSName, len(cr.Packages), len(cr.Updates))
 
 	sr.Ecosystem = cr.Ecosystem()

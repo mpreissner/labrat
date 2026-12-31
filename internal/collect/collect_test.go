@@ -246,3 +246,34 @@ func TestParseContainers(t *testing.T) {
 		t.Error("no containers section should not mean docker")
 	}
 }
+
+func TestExitCodes(t *testing.T) {
+	dnf := func(updRC, advRC string) string {
+		return "@@SECTION os\nID=ol\nVERSION_ID=9.7\n@@SECTION family\ndnf\n@@SECTION updates\n@@SECTION rc_updates\n" + updRC +
+			"\n@@SECTION advisories\n@@SECTION rc_advisories\n" + advRC + "\n@@SECTION end\n"
+	}
+	cases := []struct {
+		name, out, wantErr, wantWarn string
+	}{
+		{"dnf none", dnf("0", "0"), "", ""},
+		{"dnf updates", dnf("100", "0"), "", ""},
+		{"dnf oom", dnf("137", "137"), "exit 137: killed, most likely out of memory", "dnf advisory lookup failed"},
+		{"dnf error", dnf("1", "0"), "dnf check-update failed (exit 1)", ""},
+		{"apt fail", "@@SECTION family\napt\n@@SECTION updates\n@@SECTION rc_updates\n100\n@@SECTION end\n", "apt-get dist-upgrade --simulate failed (exit 100)", ""},
+		{"apk ok", "@@SECTION family\napk\n@@SECTION updates\n@@SECTION rc_updates\n0\n@@SECTION end\n", "", ""},
+		{"legacy output", rockyOut, "", ""},
+	}
+	for _, c := range cases {
+		r := Parse(c.out)
+		if c.wantErr == "" && r.UpdateError != "" || !strings.Contains(r.UpdateError, c.wantErr) {
+			t.Errorf("%s: UpdateError %q, want %q", c.name, r.UpdateError, c.wantErr)
+		}
+		w := strings.Join(r.Warnings, "|")
+		if c.wantWarn == "" && w != "" || !strings.Contains(w, c.wantWarn) {
+			t.Errorf("%s: warnings %q, want %q", c.name, w, c.wantWarn)
+		}
+	}
+	if got := DescribeExit(143); got != "exit 143: killed by signal 15" {
+		t.Errorf("DescribeExit(143) = %q", got)
+	}
+}

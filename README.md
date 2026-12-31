@@ -11,7 +11,13 @@ For each in-scope host it:
 2. **Evaluates CVEs**. Where the CVEs come from depends on the platform:
    - Alpine, Debian, Ubuntu, Rocky and Alma: pending updates are matched against [OSV.dev](https://osv.dev)
      for that distro.
-   - RHEL, Rocky, Alma and Fedora: the host's own `dnf updateinfo` security advisories.
+   - RHEL, Rocky, Alma, Oracle Linux and Fedora: the host's own `dnf updateinfo` security advisories.
+   - Oracle Linux: also Oracle's [OVAL errata feed](https://linux.oracle.com/security/oval/) for its
+     release. Every installed package is compared with the fixed versions in Oracle's advisories. labrat
+     reports the CVEs the pending updates fix, and the "open" ones whose fix is published but can't yet be
+     installed from the host's repositories. Oracle's CVSS v3 scores fill in what other sources lack.
+     Oracle's ksplice and FIPS builds are matched only against hosts that run them. labrat downloads the
+     feed (about 4 MB per release) at most every 12 hours and keeps it in memory.
    - Windows: the CVE IDs Microsoft publishes with each update.
 
    All of them are enriched with the CISA KEV catalog and FIRST EPSS scores.
@@ -205,7 +211,7 @@ An apply that skips the snapshot needs both `"no_snapshot": true` and `"ack_no_s
   script or style.
 - The API token is stored hashed and shown only once.
 - labrat's own outbound traffic goes to the Proxmox API, the nodes over SSH, OSV.dev, CISA (KEV),
-  FIRST (EPSS) and, if you configure it, your LLM provider. Guests themselves still reach their own
+  FIRST (EPSS), linux.oracle.com (OVAL, only when Oracle Linux hosts are scanned) and, if you configure it, your LLM provider. Guests themselves still reach their own
   package mirrors.
 
 ## Development

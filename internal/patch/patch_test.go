@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mpreissner/labrat/internal/store"
 )
@@ -167,5 +168,94 @@ func TestAutoReview(t *testing.T) {
 	}
 	if j, ok := st.ActiveJob(ctx, "qemu/101"); !ok || j.Kind != KindReview {
 		t.Fatalf("active job = %+v, want a queued review", j)
+	}
+}
+
+func TestScanDue(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SyncHosts(ctx, []store.Host{
+		{ID: "qemu/101", Kind: "qemu", Node: "pve1", VMID: 101, Name: "fresh", Status: "running"},
+		{ID: "qemu/102", Kind: "qemu", Node: "pve1", VMID: 102, Name: "never", Status: "running"},
+		{ID: "qemu/103", Kind: "qemu", Node: "pve1", VMID: 103, Name: "failed", Status: "running"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 101 finished a scan just now; 103 just failed one. Both count as recent.
+	id, _ := st.StartScan(ctx, "qemu/101")
+	_ = st.FinishScan(ctx, &store.ScanResult{Scan: store.Scan{ID: id, HostID: "qemu/101", Status: "ok", Platform: "debian"}})
+	id, _ = st.StartScan(ctx, "qemu/103")
+	_ = st.FailScan(ctx, id, "unreachable")
+
+	r := New(st, nil, nil, nil) // not started: jobs stay queued
+	n, err := r.ScanDue(ctx, true, 6*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("ScanDue queued %d, want 1", n)
+	}
+	if _, ok := st.ActiveJob(ctx, "qemu/102"); !ok {
+		t.Error("never-scanned host was not queued")
+	}
+	if _, ok := st.ActiveJob(ctx, "qemu/101"); ok {
+		t.Error("recently scanned host was queued")
+	}
+	// A manual "scan all" still covers every idle host.
+	if n, _ := r.ScanAll(ctx, false); n != 2 {
+		t.Fatalf("ScanAll queued %d, want 2", n)
+	}
+}
+
+func TestAutoReviewReuse(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SyncHosts(ctx, []store.Host{
+		{ID: "qemu/101", Kind: "qemu", Node: "pve1", VMID: 101, Name: "web01", Status: "running"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetSetting(ctx, "llm_auto", "1")
+	_ = st.SetSetting(ctx, "llm_provider", "openai")
+	scan := func(updates ...store.Update) int64 {
+		id, err := st.StartScan(ctx, "qemu/101")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.FinishScan(ctx, &store.ScanResult{Scan: store.Scan{ID: id, HostID: "qemu/101", Status: "ok", Platform: "debian"}, Updates: updates}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	vim := store.Update{Name: "vim", Installed: "9.0.1", Candidate: "9.0.2", Action: "upgrade", Jump: "patch"}
+	curl := store.Update{Name: "curl", Installed: "8.1", Candidate: "8.2", Action: "upgrade", Jump: "minor"}
+	first := scan(curl, vim)
+	_ = st.SetLLMReview(ctx, first, `{"risk":"low"}`)
+	r := New(st, nil, nil, nil)
+
+	// Same updates, in another order: the review is copied, no job queued.
+	second := scan(vim, curl)
+	r.autoReview(ctx, 0, "qemu/101")
+	if len(r.reviews) != 0 {
+		t.Fatal("review queued although updates are unchanged")
+	}
+	if sc, _ := st.Scan(ctx, second); sc.LLMReview != `{"risk":"low"}` {
+		t.Fatalf("review not reused: %q", sc.LLMReview)
+	}
+
+	// A new candidate version needs a fresh review.
+	vim.Candidate = "9.0.3"
+	scan(vim, curl)
+	r.autoReview(ctx, 0, "qemu/101")
+	if len(r.reviews) != 1 {
+		t.Fatalf("review queue=%d, want 1 after updates changed", len(r.reviews))
 	}
 }

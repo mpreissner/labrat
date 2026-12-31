@@ -711,12 +711,46 @@ func (r *Runner) autoReview(ctx context.Context, scanJobID int64, hostID string)
 	if err != nil || h.Scan == nil || h.Scan.Status != "ok" || h.Scan.UpdateCount == 0 {
 		return
 	}
+	// Reuse the last review when the pending updates have not changed, so a
+	// rescan does not tie up the model for the same answer.
+	if prevID, review, err := r.Store.PreviousReview(ctx, hostID, h.Scan.ID); err == nil {
+		cur, err1 := r.Store.Updates(ctx, h.Scan.ID)
+		prev, err2 := r.Store.Updates(ctx, prevID)
+		if err1 == nil && err2 == nil && sameUpdates(cur, prev) {
+			if err := r.Store.SetLLMReview(ctx, h.Scan.ID, review); err == nil {
+				r.logf(ctx, scanJobID, "pending updates unchanged since scan %d; reused its llm review", prevID)
+				return
+			}
+		}
+	}
 	id, err := r.Enqueue(ctx, hostID, KindReview, Options{})
 	if err != nil {
 		r.logf(ctx, scanJobID, "warning: could not queue llm review: %v", err)
 		return
 	}
 	r.logf(ctx, scanJobID, "queued llm review as job %d", id)
+}
+
+// sameUpdates reports whether two scans offer the same set of updates.
+func sameUpdates(a, b []store.Update) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	key := func(us []store.Update) []string {
+		out := make([]string, len(us))
+		for i, u := range us {
+			out[i] = strings.Join([]string{u.Name, u.Arch, u.Installed, u.Candidate, u.Action, u.KB}, "\x00")
+		}
+		sort.Strings(out)
+		return out
+	}
+	ka, kb := key(a), key(b)
+	for i := range ka {
+		if ka[i] != kb[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Runner) review(ctx context.Context, jobID int64, hostID string) error {
@@ -799,16 +833,38 @@ func (r *Runner) SyncInventory(ctx context.Context) (int, error) {
 
 // ScanAll queues a scan for every in-scope, reachable host without an active job.
 func (r *Runner) ScanAll(ctx context.Context, refresh bool) (int, error) {
+	return r.scanHosts(ctx, refresh, 0)
+}
+
+// ScanDue queues a scan for every in-scope, reachable host whose last scan
+// attempt started at least interval ago, so a restart does not rescan hosts
+// that were scanned recently.
+func (r *Runner) ScanDue(ctx context.Context, refresh bool, interval time.Duration) (int, error) {
+	// Some slack, so a host scanned just after one tick is due at the next.
+	return r.scanHosts(ctx, refresh, interval-interval/10)
+}
+
+func (r *Runner) scanHosts(ctx context.Context, refresh bool, minAge time.Duration) (int, error) {
 	hosts, err := r.Store.Hosts(ctx)
 	if err != nil {
 		return 0, err
 	}
+	var last map[string]int64
+	if minAge > 0 {
+		if last, err = r.Store.LastScanStarts(ctx); err != nil {
+			return 0, err
+		}
+	}
+	cutoff := time.Now().Add(-minAge).Unix()
 	n := 0
 	for _, h := range hosts {
 		if !h.InScope() || (h.Kind != "node" && h.Status != "running") || (h.Kind == "node" && h.Status != "online") {
 			continue
 		}
 		if h.Scan != nil && h.Scan.Status == "unsupported" {
+			continue
+		}
+		if at, ok := last[h.ID]; ok && at > cutoff {
 			continue
 		}
 		if _, err := r.Enqueue(ctx, h.ID, KindScan, Options{Refresh: refresh}); err == nil {
@@ -818,8 +874,8 @@ func (r *Runner) ScanAll(ctx context.Context, refresh bool) (int, error) {
 	return n, nil
 }
 
-// Schedule syncs inventory and scans every interval, refreshes KEV daily and
-// prunes old jobs. It blocks until ctx is cancelled.
+// Schedule syncs inventory, scans each host once per interval, refreshes KEV
+// daily and prunes old jobs. It blocks until ctx is cancelled.
 func (r *Runner) Schedule(ctx context.Context, interval time.Duration) {
 	kevEvery := 24 * time.Hour
 	var lastKEV time.Time
@@ -836,7 +892,9 @@ func (r *Runner) Schedule(ctx context.Context, interval time.Duration) {
 			slog.Warn("inventory sync failed", "err", err)
 		}
 		if interval > 0 {
-			if n, err := r.ScanAll(ctx, true); err == nil {
+			if n, err := r.ScanDue(ctx, true, interval); err != nil {
+				slog.Warn("scheduled scans failed", "err", err)
+			} else if n > 0 {
 				slog.Info("scheduled scans queued", "count", n)
 			}
 		}
@@ -844,9 +902,11 @@ func (r *Runner) Schedule(ctx context.Context, interval time.Duration) {
 		_ = r.Store.PurgeSessions(ctx)
 	}
 	tick()
-	period := interval
-	if period <= 0 || period > kevEvery {
-		period = kevEvery
+	// Check hourly; each tick scans only the hosts that are due, so a restart
+	// neither rescans everything nor pushes the next scan a full interval out.
+	period := time.Hour
+	if interval > 0 && interval < period {
+		period = interval
 	}
 	t := time.NewTicker(period)
 	defer t.Stop()

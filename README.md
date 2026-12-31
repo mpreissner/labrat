@@ -134,7 +134,7 @@ The first connection to each node trusts and records its host key. You can inste
 | `LABRAT_SSH_KNOWN_HOSTS` | | Pinned host keys; otherwise trust on first use |
 | `LABRAT_ADMIN_PASSWORD` | | Sets the admin password at startup |
 | `LABRAT_LLM_API_KEY` | | Key for the Anthropic LLM provider |
-| `LABRAT_SCAN_INTERVAL` | `6h` | Scheduled inventory sync and scans; `0` disables scans |
+| `LABRAT_SCAN_INTERVAL` | `6h` | How often each host is rescanned (checked hourly, so a restart only scans hosts that are due); `0` disables scheduled scans |
 | `LABRAT_WORKERS` | `4` | Concurrent jobs |
 
 Other settings live in the UI: the LLM provider, snapshots kept per guest, the API token and the password.

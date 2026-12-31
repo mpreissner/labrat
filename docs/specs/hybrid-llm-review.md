@@ -281,11 +281,19 @@ Tests in `internal/llm`: canonical unit grouping; the fingerprint stays stable w
 
 Tests in `internal/web`: the settings POST for the mode and for clearing the cache, and the host page showing an inherited review and the evaluation badges.
 
-## Open questions
+## Resolved questions
 
-1. **Default mode:** I propose `hybrid`. Alternatively ship `host` as the
-   default and switch over by hand.
-2. **Rules shortcut on by default:** this gives the largest saving on a local
-   model, but most "all low" hosts will then have no LLM-written text.
-3. **Prompt for Debian and Ubuntu `jump=stable` units:** they are cheap to
-   batch, so I would still send them to the model rather than auto-rate them low.
+1. **Default mode:** `hybrid`.
+2. **Rules shortcut:** on by default. Only `llm_rules_synth=0` turns it off.
+3. **Debian and Ubuntu `jump=stable` units:** still sent to the model.
+
+## Implementation notes (deviations from the design above)
+
+- **No distro column:** the distro is derived from the scan by `llm.Distro`. Nothing new is stored on scans.
+- **Fingerprints** live in a `review_fps(scan_id, fp)` table, which is cascade-deleted with its scan. Scans get no new column.
+- **Grouping** uses the exact `(distro, unit, from, to, action)` key. The unit is the KB, else the source package, else the package name.
+- **Naming:** the host-mode entry point is `llm.ReviewHost`, because `Review` is the result type.
+- **Copies of copies** keep the original `InheritedFrom`, not the intermediate host.
+- **Rules reviews and copying:** a review written by rule is not copied while the rules shortcut is off.
+- **Manual reviews** never copy. They always evaluate and summarise.
+- **Partial evaluation:** a unit that still fails after the retry and the split is skipped and counted as "not evaluated". The rules shortcut never applies while any unit is skipped.

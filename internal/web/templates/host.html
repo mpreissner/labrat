@@ -38,6 +38,8 @@
 {{with .D.Review}}
 <section class="card review">
   <h2>LLM review {{template "band" .Risk}} <span class="muted small">{{.Model}} · {{ago .CreatedAt}} · advisory only</span></h2>
+  {{if .InheritedFrom}}<p class="muted small">Copied from <a href="{{hostURL .InheritedFrom.HostID}}">{{.InheritedFrom.Host}}</a> (scan {{.InheritedFrom.Scan}}): same updates, host facts and model.</p>
+  {{else if eq .Mode "hybrid"}}<p class="muted small">Hybrid · {{.Evaluated}} updates evaluated, {{.Cached}} from cache{{if .Skipped}}, {{.Skipped}} not evaluated{{end}}{{if eq .Synth "rules"}} · summarised by rule: every update is low risk{{end}}</p>{{end}}
   <p>{{.Summary}}</p>
   {{with .Concerns}}<h3>Concerns</h3><ul>{{range .}}<li>{{.}}</li>{{end}}</ul>{{end}}
   {{with .Recommendations}}<h3>Recommendations</h3><ul>{{range .}}<li>{{.}}</li>{{end}}</ul>{{end}}
@@ -87,12 +89,13 @@
 {{if .D.Updates}}
 <h2>Pending updates ({{len .D.Updates}})</h2>
 <table class="grid">
-<thead><tr><th>Package</th><th>Version</th><th>Risk</th><th>Why</th><th>Vulns fixed</th></tr></thead>
+<thead><tr><th>Package</th><th>Version</th><th>Risk</th>{{if .D.Evals}}<th>LLM</th>{{end}}<th>Why</th><th>Vulns fixed</th></tr></thead>
 <tbody>
-{{range .D.Updates}}<tr>
+{{range $i, $u := .D.Updates}}<tr>
   <td data-l="Package"><b>{{.Name}}</b>{{if .Title}}<div class="muted small">{{.Title}}</div>{{end}}{{if .KB}} <span class="muted">{{.KB}}</span>{{end}}{{if and .Source (ne .Source .Name)}} <span class="muted small">src {{.Source}}</span>{{end}}{{if ne .Action "upgrade"}} <span class="badge">{{.Action}}</span>{{end}}</td>
   <td data-l="Version" class="wrap"><span class="muted">{{or .Installed "—"}}</span> → {{or .Candidate "—"}}{{with .Jump}} <span class="badge">{{.}}</span>{{end}}</td>
   <td data-l="Risk"><span class="badge b-{{if ge .RiskScore 55}}high{{else if ge .RiskScore 25}}medium{{else}}low{{end}}">{{.RiskScore}}</span></td>
+  {{if $.D.Evals}}<td data-l="LLM" class="wrap small">{{with index $.D.Evals $i}}<span class="badge b-{{.Risk}}">{{.Risk}}</span> {{.Note}}{{with .Watch}}<div class="muted">watch: {{join . "; "}}</div>{{end}}{{else}}<span class="muted">—</span>{{end}}</td>{{end}}
   <td data-l="Why" class="wrap small">{{join .RiskReasons "; "}}{{with .Advisory}}<div class="muted">{{.}}</div>{{end}}</td>
   <td data-l="Vulns fixed" class="wrap small">{{range $i, $v := .Fixed}}{{if lt $i 6}}{{$v}} {{end}}{{end}}{{if gt (len .Fixed) 6}}+{{len .Fixed}} total{{end}}{{with .Open}}<div class="muted">{{len .}} still open after update</div>{{end}}</td>
 </tr>{{end}}

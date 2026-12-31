@@ -185,8 +185,32 @@ API key in `LABRAT_LLM_API_KEY` or `ANTHROPIC_API_KEY`.
 The API key is optional. labrat asks for JSON output and retries without `response_format` for servers
 that don't support it. `<think>` blocks from reasoning models are ignored.
 
-Each review sends the host name, OS, tags, pending package names and versions, and vulnerability IDs
-to the provider. It sends no credentials or file contents.
+### Review modes
+
+**Hybrid** (the default) keeps model use low on fleets of similar hosts:
+
+1. Updates are grouped into units (a source package, or a Windows KB) per distro. Each unit
+   (`distro, unit, from, to, action`) is evaluated once for breakage risk, in batches of 20, and
+   cached by model and prompt version. Another host with the same update reuses the cached result.
+2. A short per-host summary is written from those results plus the host's tags, failed services
+   and notable vulnerabilities.
+3. **Rules shortcut** (on by default): if every unit is rated low, nothing is removed, no service
+   has failed and the host is not tagged `prod`, the summary is written by a rule, with no model
+   call.
+4. A host whose scan has the same fingerprint (distro, updates, tags, failed services,
+   vulnerabilities) as one reviewed in the last 30 days copies that review. Such a review shows
+   "Copied from <host>". A review you start by hand is never copied.
+
+The host page shows each update's cached rating in an *LLM* column. The API returns it as `llm_eval`.
+**Settings → LLM review** shows how many evaluations are cached and can clear them. Evaluations
+unused for 90 days are pruned. Changing the model starts a fresh cache.
+
+**Per host** sends one prompt per host with everything in it, as earlier versions did.
+
+Hybrid evaluation prompts carry no host name: they hold only the distro, package names and versions,
+advisory IDs and CVE counts. Summary prompts add the host's tags, failed services and notable
+vulnerabilities. Per-host prompts also include the host name. No credentials or file contents are
+sent.
 
 ## Containers
 

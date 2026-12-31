@@ -131,7 +131,7 @@ func Open(path string) (*Store, error) {
 	// One connection serialises writers and avoids SQLITE_BUSY entirely; the
 	// workload is tiny. Never nest queries while holding rows open.
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema + containerSchema); err != nil {
+	if _, err := db.Exec(schema + containerSchema + evalSchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}

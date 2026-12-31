@@ -28,13 +28,71 @@ type Review struct {
 	Recommendations []string `json:"recommendations"`
 	Model           string   `json:"model,omitempty"`
 	CreatedAt       int64    `json:"created_at,omitempty"`
+
+	// Hybrid-mode bookkeeping; empty for host-mode reviews.
+	Mode          string `json:"mode,omitempty"`  // host | hybrid
+	Synth         string `json:"synth,omitempty"` // llm | rules
+	InheritedFrom *Ref   `json:"inherited_from,omitempty"`
+	Evaluated     int    `json:"evaluated,omitempty"` // units sent to the model in this job
+	Cached        int    `json:"cached,omitempty"`    // units answered from the cache
+	Skipped       int    `json:"skipped,omitempty"`   // units the model failed to evaluate
 }
 
-// Reviewer produces a Review from a prompt.
-type Reviewer interface {
-	Review(ctx context.Context, prompt string) (*Review, error)
-	Name() string
+// Ref points at the scan a review was copied from.
+type Ref struct {
+	HostID string `json:"host_id"`
+	Host   string `json:"host"`
+	Scan   int64  `json:"scan"`
 }
+
+// Reviewer makes one structured call to a model. Name is provider/model and
+// doubles as the evaluation cache's model key.
+type Reviewer interface {
+	Name() string
+	Call(ctx context.Context, system, user string, schema map[string]any) (string, error)
+}
+
+// ReviewHost asks for a whole-host verdict from one prompt (host mode).
+func ReviewHost(ctx context.Context, r Reviewer, prompt string) (*Review, error) {
+	return reviewCall(ctx, r, systemPrompt, prompt)
+}
+
+func reviewCall(ctx context.Context, r Reviewer, system, prompt string) (*Review, error) {
+	text, err := r.Call(ctx, system, prompt, schema)
+	if err != nil {
+		return nil, err
+	}
+	out, err := parseReview(text)
+	if err != nil {
+		return nil, err
+	}
+	out.Model = modelName(r.Name())
+	return out, nil
+}
+
+func modelName(key string) string {
+	if _, m, ok := strings.Cut(key, "/"); ok {
+		return m
+	}
+	return key
+}
+
+// ModelKey is the Name a Reviewer built from s would report, without
+// building one.
+func ModelKey(s Settings) string {
+	switch s.Provider {
+	case "anthropic":
+		if s.Model == "" {
+			return "anthropic/" + defaultAnthropicModel
+		}
+		return "anthropic/" + s.Model
+	case "openai":
+		return "openai/" + s.Model
+	}
+	return ""
+}
+
+const defaultAnthropicModel = "claude-opus-5-6"
 
 // Settings selects and configures a provider.
 type Settings struct {
@@ -54,7 +112,7 @@ func New(s Settings) (Reviewer, error) {
 	case "anthropic":
 		model := s.Model
 		if model == "" {
-			model = "claude-opus-5-6"
+			model = defaultAnthropicModel
 		}
 		effort := s.Effort
 		if effort == "" {
@@ -111,14 +169,14 @@ type anthropicReviewer struct {
 
 func (a *anthropicReviewer) Name() string { return "anthropic/" + a.model }
 
-func (a *anthropicReviewer) Review(ctx context.Context, prompt string) (*Review, error) {
+func (a *anthropicReviewer) Call(ctx context.Context, system, user string, schema map[string]any) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	msg, err := a.client.Beta.Messages.New(ctx, anthropic.BetaMessageNewParams{
 		Model:     anthropic.Model(a.model),
 		MaxTokens: 16000,
-		System:    []anthropic.BetaTextBlockParam{{Text: systemPrompt}},
-		Messages:  []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(prompt))},
+		System:    []anthropic.BetaTextBlockParam{{Text: system}},
+		Messages:  []anthropic.BetaMessageParam{anthropic.NewBetaUserMessage(anthropic.NewBetaTextBlock(user))},
 		Betas:     []anthropic.AnthropicBeta{anthropic.AnthropicBetaServerSideFallback2026_07_01},
 		Fallbacks: anthropic.BetaFallbacksParamOfDefault(),
 		OutputConfig: anthropic.BetaOutputConfigParam{
@@ -127,13 +185,13 @@ func (a *anthropicReviewer) Review(ctx context.Context, prompt string) (*Review,
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("anthropic: %w", err)
+		return "", fmt.Errorf("anthropic: %w", err)
 	}
 	switch msg.StopReason {
 	case anthropic.BetaStopReasonRefusal:
-		return nil, errors.New("anthropic: model declined to review")
+		return "", errors.New("anthropic: model declined to review")
 	case anthropic.BetaStopReasonSchemaEnforcementFailed:
-		return nil, errors.New("anthropic: response did not match the schema")
+		return "", &parseError{"anthropic: response did not match the schema"}
 	}
 	var text strings.Builder
 	for _, block := range msg.Content {
@@ -141,12 +199,7 @@ func (a *anthropicReviewer) Review(ctx context.Context, prompt string) (*Review,
 			text.WriteString(t.Text)
 		}
 	}
-	r, err := parseReview(text.String())
-	if err != nil {
-		return nil, err
-	}
-	r.Model = string(msg.Model)
-	return r, nil
+	return text.String(), nil
 }
 
 // ---- OpenAI-compatible (Ollama, llama.cpp, vLLM, LM Studio, OpenAI) ----
@@ -158,12 +211,12 @@ type openAIReviewer struct {
 
 func (o *openAIReviewer) Name() string { return "openai/" + o.model }
 
-func (o *openAIReviewer) Review(ctx context.Context, prompt string) (*Review, error) {
+func (o *openAIReviewer) Call(ctx context.Context, system, user string, _ map[string]any) (string, error) {
 	body := map[string]any{
 		"model": o.model,
 		"messages": []map[string]string{
-			{"role": "system", "content": systemPrompt},
-			{"role": "user", "content": prompt},
+			{"role": "system", "content": system},
+			{"role": "user", "content": user},
 		},
 		"temperature":     0.2,
 		"response_format": map[string]string{"type": "json_object"},
@@ -174,15 +227,7 @@ func (o *openAIReviewer) Review(ctx context.Context, prompt string) (*Review, er
 		delete(body, "response_format")
 		text, _, err = o.post(ctx, body)
 	}
-	if err != nil {
-		return nil, err
-	}
-	r, err := parseReview(text)
-	if err != nil {
-		return nil, err
-	}
-	r.Model = o.model
-	return r, nil
+	return text, err
 }
 
 func (o *openAIReviewer) post(ctx context.Context, body map[string]any) (string, int, error) {
@@ -222,25 +267,42 @@ func (o *openAIReviewer) post(ctx context.Context, body map[string]any) (string,
 
 var thinkRe = regexp.MustCompile(`(?s)<think>.*?</think>`)
 
-// parseReview extracts the JSON object from model text, tolerating code fences
-// and reasoning tags emitted by local models.
-func parseReview(text string) (*Review, error) {
+// parseError means the model answered but not with usable JSON. Batch
+// evaluation splits and retries on it; other errors end the job.
+type parseError struct{ msg string }
+
+func (e *parseError) Error() string { return e.msg }
+
+// extractJSON unmarshals the JSON object in model text into v, tolerating
+// code fences and reasoning tags emitted by local models.
+func extractJSON(text string, v any) error {
 	text = thinkRe.ReplaceAllString(text, "")
 	start := strings.Index(text, "{")
 	end := strings.LastIndex(text, "}")
 	if start < 0 || end <= start {
-		return nil, fmt.Errorf("llm: no JSON object in response: %s", truncate(text, 200))
+		return &parseError{fmt.Sprintf("llm: no JSON object in response: %s", truncate(text, 200))}
 	}
-	var r Review
-	if err := json.Unmarshal([]byte(text[start:end+1]), &r); err != nil {
-		return nil, fmt.Errorf("llm: invalid JSON: %w", err)
+	if err := json.Unmarshal([]byte(text[start:end+1]), v); err != nil {
+		return &parseError{fmt.Sprintf("llm: invalid JSON: %v", err)}
 	}
-	r.Risk = strings.ToLower(strings.TrimSpace(r.Risk))
-	switch r.Risk {
+	return nil
+}
+
+func normRisk(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	switch s {
 	case "low", "medium", "high":
-	default:
-		r.Risk = "unknown"
+		return s
 	}
+	return "unknown"
+}
+
+func parseReview(text string) (*Review, error) {
+	var r Review
+	if err := extractJSON(text, &r); err != nil {
+		return nil, err
+	}
+	r.Risk = normRisk(r.Risk)
 	r.CreatedAt = time.Now().Unix()
 	return &r, nil
 }
@@ -261,25 +323,7 @@ const maxPromptUpdates = 150
 func BuildPrompt(h *store.Host, sc *store.Scan, updates []store.Update, vulns []*store.Vuln) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Host: %s (%s on node %s)\n", h.Name, h.Kind, h.Node)
-	fmt.Fprintf(&b, "OS: %s\n", sc.OSName)
-	if len(h.TagList()) > 0 {
-		fmt.Fprintf(&b, "Tags: %s\n", strings.Join(h.TagList(), ", "))
-	}
-	fmt.Fprintf(&b, "Reboot already pending: %v\n", sc.RebootRequired)
-	if len(sc.FailedServices) > 0 {
-		fmt.Fprintf(&b, "Services already failed: %s\n", strings.Join(sc.FailedServices, ", "))
-	}
-	if len(sc.InUse) > 0 {
-		n := sc.InUse
-		if len(n) > 60 {
-			n = n[:60]
-		}
-		fmt.Fprintf(&b, "Packages used by running processes: %s\n", strings.Join(n, ", "))
-	}
-	fmt.Fprintf(&b, "Heuristic host risk score (rule-based, for context): %d/100 (%s)\n", sc.RiskScore, sc.RiskBand)
-	fmt.Fprintf(&b, "Vulnerabilities fixed by these updates: %d (KEV: %d, max CVSS %.1f); still open after: %d\n\n",
-		sc.VulnFixable, sc.VulnKEV, sc.MaxCVSS, sc.VulnOpen)
-
+	writeHostFacts(&b, h, sc)
 	fmt.Fprintf(&b, "Pending updates (%d), highest heuristic risk first:\n", len(updates))
 	for i, u := range updates {
 		if i == maxPromptUpdates {
@@ -318,7 +362,34 @@ func BuildPrompt(h *store.Host, sc *store.Scan, updates []store.Update, vulns []
 		}
 		fmt.Fprintf(&b, "%s (%s; risk %d)\n", line, strings.Join(flags, ", "), u.RiskScore)
 	}
+	writeNotableVulns(&b, vulns)
+	return b.String()
+}
 
+// writeHostFacts writes what is specific to the host but not its identity,
+// so identical hosts get identical prompts apart from the first line.
+func writeHostFacts(b *strings.Builder, h *store.Host, sc *store.Scan) {
+	fmt.Fprintf(b, "OS: %s\n", sc.OSName)
+	if len(h.TagList()) > 0 {
+		fmt.Fprintf(b, "Tags: %s\n", strings.Join(h.TagList(), ", "))
+	}
+	fmt.Fprintf(b, "Reboot already pending: %v\n", sc.RebootRequired)
+	if len(sc.FailedServices) > 0 {
+		fmt.Fprintf(b, "Services already failed: %s\n", strings.Join(sc.FailedServices, ", "))
+	}
+	if len(sc.InUse) > 0 {
+		n := sc.InUse
+		if len(n) > 60 {
+			n = n[:60]
+		}
+		fmt.Fprintf(b, "Packages used by running processes: %s\n", strings.Join(n, ", "))
+	}
+	fmt.Fprintf(b, "Heuristic host risk score (rule-based, for context): %d/100 (%s)\n", sc.RiskScore, sc.RiskBand)
+	fmt.Fprintf(b, "Vulnerabilities fixed by these updates: %d (KEV: %d, max CVSS %.1f); still open after: %d\n\n",
+		sc.VulnFixable, sc.VulnKEV, sc.MaxCVSS, sc.VulnOpen)
+}
+
+func writeNotableVulns(b *strings.Builder, vulns []*store.Vuln) {
 	var notable []string
 	for _, v := range vulns {
 		if v.Status == "fixed" && (v.KEV || v.CVSSScore >= 7 || v.EPSS >= 0.1) {
@@ -333,7 +404,6 @@ func BuildPrompt(h *store.Host, sc *store.Scan, updates []store.Update, vulns []
 		b.WriteString(strings.Join(notable, "\n"))
 		b.WriteString("\n")
 	}
-	return b.String()
 }
 
 func orDash(s string) string {

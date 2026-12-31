@@ -81,9 +81,12 @@ func New(s Settings) (Reviewer, error) {
 	return nil, ErrDisabled
 }
 
-const systemPrompt = `You are a cautious Linux and Windows systems administrator reviewing pending patches for a homelab host before they are applied.
-Judge the risk that applying ALL pending updates breaks the applications running on the host, and weigh it against the security value of the fixes.
-Consider: major version jumps, kernel/libc/init/runtime changes, packages used by running processes, database and web servers, config file prompts, required reboots, and failed services already present.
+const systemPrompt = `You are an experienced Linux and Windows systems administrator reviewing pending patches for a homelab host before they are applied.
+Judge the realistic risk that applying ALL pending updates breaks the applications running on the host, and weigh it against the security value of the fixes.
+Be calibrated, not alarmist. Updates from a distribution's own stable or security channel (Debian point and security releases such as ~deb13u1 or +deb12u6, Ubuntu SRUs, RHEL-family errata, Alpine stable-branch rebuilds, Windows cumulative updates) are backported and tested to avoid behaviour changes, and they rarely break anything, including for core packages such as the kernel, libc, systemd, dbus, OpenSSL or Python. Updates marked jump=stable are of this kind.
+A required reboot or service restart is downtime to schedule, not a risk of breakage; mention it as a recommendation, not as a reason to rate the risk higher.
+Rate "high" only for a specific, nameable reason: a major version upgrade of a database, web server, language runtime, container runtime or the hypervisor stack; a distribution release upgrade; a package that will be removed; an update likely to prompt about changed config files; or services that are already failing. Rate "medium" for real upstream minor upgrades of core or in-use packages. Otherwise rate "low".
+The heuristic score is context from simple rules, not a verdict; disagree with it when the evidence warrants. Name the packages behind every concern.
 Respond only with JSON: {"risk": "low"|"medium"|"high", "summary": string, "concerns": [string], "recommendations": [string]}. Keep the summary under 80 words and each list item to one sentence.`
 
 var schema = map[string]any{
@@ -273,7 +276,7 @@ func BuildPrompt(h *store.Host, sc *store.Scan, updates []store.Update, vulns []
 		}
 		fmt.Fprintf(&b, "Packages used by running processes: %s\n", strings.Join(n, ", "))
 	}
-	fmt.Fprintf(&b, "Heuristic host risk score: %d/100 (%s)\n", sc.RiskScore, sc.RiskBand)
+	fmt.Fprintf(&b, "Heuristic host risk score (rule-based, for context): %d/100 (%s)\n", sc.RiskScore, sc.RiskBand)
 	fmt.Fprintf(&b, "Vulnerabilities fixed by these updates: %d (KEV: %d, max CVSS %.1f); still open after: %d\n\n",
 		sc.VulnFixable, sc.VulnKEV, sc.MaxCVSS, sc.VulnOpen)
 

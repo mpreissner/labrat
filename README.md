@@ -166,8 +166,10 @@ The heuristic score always works offline. An LLM review adds a second opinion on
 updates could break what the host runs. Configure it under **Settings → LLM review**. Enable
 *auto-review* to queue one after every scan that finds updates. Reviews run as their own jobs, one
 at a time across all hosts, so a local model server gets one request at a time and scans never wait
-on it. A review still waiting its turn is cancelled if another job (a scan or an apply) is started
-on that host; the next scan queues a fresh one.
+on it. A review never blocks a host. If you start a scan, apply or rollback while a review is still
+waiting its turn, labrat cancels the review. If the review is already running, labrat asks you to
+confirm first, then cancels it and discards its result. Through the API, send `"cancel_review": true`.
+Without it, the request gets 409 Conflict. The next scan queues a fresh review.
 
 **Anthropic**: the provider is `anthropic` and the model defaults to `claude-opus-5-6`. labrat reads the
 key from `LABRAT_LLM_API_KEY`, then `ANTHROPIC_API_KEY`, then the key saved in Settings. Server-side

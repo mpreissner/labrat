@@ -115,10 +115,19 @@ func TestReviewQueue(t *testing.T) {
 	if ok, _ := st.ClaimJob(ctx, rid); !ok {
 		t.Fatal("could not claim queued review")
 	}
-	if _, err := r.Enqueue(ctx, "qemu/101", KindScan, Options{}); !errors.Is(err, ErrBusy) {
-		t.Fatalf("scan over running review: %v, want ErrBusy", err)
+	if _, err := r.Enqueue(ctx, "qemu/101", KindScan, Options{}); !errors.Is(err, ErrReviewRunning) || !errors.Is(err, ErrBusy) {
+		t.Fatalf("scan over running review: %v, want ErrReviewRunning", err)
 	}
+	// Confirmed, the scan cancels the running review.
+	if _, err := r.Enqueue(ctx, "qemu/101", KindScan, Options{CancelReview: true}); err != nil {
+		t.Fatalf("confirmed scan over running review: %v", err)
+	}
+	// The review's worker finishing late does not overwrite the cancellation.
 	_ = st.FinishJob(ctx, rid, "ok", "")
+	j, _ = st.Job(ctx, rid)
+	if j.Status != "failed" || j.Error != "cancelled: superseded by a scan job" {
+		t.Errorf("running review = %s %q, want failed/cancelled", j.Status, j.Error)
+	}
 }
 
 func TestAutoReview(t *testing.T) {

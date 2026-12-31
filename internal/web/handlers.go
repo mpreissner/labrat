@@ -286,9 +286,12 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 		sort.Slice(snaps, func(i, j int) bool { return snaps[i].Name > snaps[j].Name })
 	}
 	active, busy := s.Store.ActiveJob(r.Context(), id)
+	// An LLM review does not block the other actions: starting one cancels
+	// the review after the user confirms.
+	reviewing := busy && active.Kind == patch.KindReview
 	s.render(w, r, "host.html", map[string]any{
 		"Title": d.Host.Name, "D": d, "Snapshots": snaps, "SnapErr": snapErr,
-		"Busy": busy, "ActiveJob": active, "LLM": s.llmEnabled(r.Context()),
+		"Busy": busy && !reviewing, "Reviewing": reviewing, "ActiveJob": active, "LLM": s.llmEnabled(r.Context()),
 	})
 }
 
@@ -330,6 +333,9 @@ func optionsFromForm(r *http.Request) patch.Options {
 		Reboot:      r.FormValue("reboot"),
 		ConfirmName: strings.TrimSpace(r.FormValue("confirm_name")),
 		Snapshot:    r.FormValue("snapshot"),
+		// Set by the host page when its confirm dialog warned that the
+		// running LLM review will be cancelled.
+		CancelReview: r.FormValue("cancel_review") == "1",
 	}
 }
 

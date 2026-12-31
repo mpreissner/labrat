@@ -519,6 +519,39 @@ func (s *Store) LatestScanAttempt(ctx context.Context, hostID string) (*Scan, er
 	return s.Scan(ctx, id)
 }
 
+// LastScanStarts returns, per host, when its newest scan attempt (successful
+// or not) started, in Unix seconds.
+func (s *Store) LastScanStarts(ctx context.Context) (map[string]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT host_id, MAX(started_at) FROM scans GROUP BY host_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var at int64
+		if err := rows.Scan(&id, &at); err != nil {
+			return nil, err
+		}
+		out[id] = at
+	}
+	return out, rows.Err()
+}
+
+// PreviousReview returns the newest scan of a host older than before that
+// carries an LLM review.
+func (s *Store) PreviousReview(ctx context.Context, hostID string, before int64) (int64, string, error) {
+	var id int64
+	var review string
+	err := s.db.QueryRowContext(ctx, `SELECT id, llm_review FROM scans WHERE host_id=? AND id<? AND llm_review!='' ORDER BY id DESC LIMIT 1`,
+		hostID, before).Scan(&id, &review)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", ErrNotFound
+	}
+	return id, review, err
+}
+
 func (s *Store) SetLLMReview(ctx context.Context, scanID int64, review string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE scans SET llm_review=? WHERE id=?`, review, scanID)
 	return err

@@ -1,0 +1,32 @@
+# Podman quadlet for labrat. Copy to /etc/containers/systemd/labrat.container
+# (rootful; inside an unprivileged LXC the LXC is the user-namespace boundary),
+# then: systemctl daemon-reload && systemctl start labrat
+#
+# Settings go in /etc/labrat/labrat.env (mode 0600), see .env.example.
+[Unit]
+Description=labrat - Proxmox patch and vulnerability manager
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+ContainerName=labrat
+# Pin the minor line; patch releases arrive with `podman auto-update`.
+Image=ghcr.io/mpreissner/labrat:0.1
+AutoUpdate=registry
+EnvironmentFile=/etc/labrat/labrat.env
+PublishPort=8080:8080
+# Database, SSH key and trivy DB. Podman copies the image's /data (owned by
+# uid 65532) into the new volume, so no chown is needed.
+Volume=labrat-data:/data
+ReadOnly=true
+Tmpfs=/tmp
+NoNewPrivileges=true
+DropCapability=all
+
+[Service]
+Restart=always
+# The first start pulls the image.
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

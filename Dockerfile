@@ -1,11 +1,15 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26-alpine AS build
+# The Go stage runs on the build machine and cross-compiles, so multi-arch
+# builds need no emulation.
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/labrat ./cmd/labrat \
+ARG TARGETOS=linux
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/labrat ./cmd/labrat \
  && mkdir -p /out/data
 
 FROM gcr.io/distroless/static-debian12:nonroot

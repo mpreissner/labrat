@@ -2,7 +2,9 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"net/http"
 	"sort"
@@ -183,8 +185,23 @@ func containerRow(h *store.Host, c store.Container) *treeNode {
 	return t
 }
 
+// Version fingerprints the tree's content. The tree polls with the version
+// it shows and gets 204 (htmx swaps nothing) while nothing changed, so a
+// periodic refresh does not rebuild the pane under the user's scroll.
+func (n *treeNode) Version() string {
+	b, _ := json.Marshal(n)
+	h := fnv.New64a()
+	h.Write(b)
+	return strconv.FormatUint(h.Sum64(), 36)
+}
+
 func (s *Server) treeFragment(w http.ResponseWriter, r *http.Request) {
-	s.fragment(w, http.StatusOK, "ws_datacenter.html", "tree", map[string]any{"Tree": s.treeData(r.Context())})
+	tree := s.treeData(r.Context())
+	if v := r.URL.Query().Get("v"); v != "" && v == tree.Version() {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	s.fragment(w, http.StatusOK, "ws_datacenter.html", "tree", map[string]any{"Tree": tree})
 }
 
 // ---- task pane ----

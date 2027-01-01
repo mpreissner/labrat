@@ -1,4 +1,4 @@
-{{define "tree"}}<div id="tree" hx-get="/fragments/tree" hx-trigger="every 15s, refresh-tree from:body" hx-target="this" hx-swap="outerHTML">
+{{define "tree"}}<div id="tree" hx-get="/fragments/tree?v={{with .Tree}}{{.Version}}{{end}}" hx-trigger="every 15s, refresh-tree from:body" hx-target="this" hx-swap="outerHTML settle:0ms">
 <div class="tree-body" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML" role="tree">
 {{with .Tree}}{{template "treenode" .}}{{end}}
 </div>

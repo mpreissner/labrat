@@ -23,22 +23,7 @@ import (
 )
 
 var funcs = template.FuncMap{
-	"ago": func(ts int64) string {
-		if ts == 0 {
-			return "never"
-		}
-		d := time.Since(time.Unix(ts, 0))
-		switch {
-		case d < time.Minute:
-			return "just now"
-		case d < time.Hour:
-			return fmt.Sprintf("%dm ago", int(d.Minutes()))
-		case d < 48*time.Hour:
-			return fmt.Sprintf("%dh ago", int(d.Hours()))
-		default:
-			return fmt.Sprintf("%dd ago", int(d.Hours()/24))
-		}
-	},
+	"ago": ago,
 	"ts": func(ts int64) string {
 		if ts == 0 {
 			return "—"
@@ -98,6 +83,23 @@ func hostIDFromPath(r *http.Request) (string, error) {
 		return "", store.ErrNotFound
 	}
 	return kind + "/" + name, nil
+}
+
+func ago(ts int64) string {
+	if ts == 0 {
+		return "never"
+	}
+	d := time.Since(time.Unix(ts, 0))
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	}
 }
 
 // ---- dashboard ----
@@ -188,17 +190,25 @@ func (s *Server) datacenter(w http.ResponseWriter, r *http.Request, hosts, scope
 	}
 	switch sel {
 	case "hosts":
-		data["Hosts"] = hostsTable{Rows: filterHosts(hostItems(scoped), q, time.Now()), Q: q}
+		sec, _ := s.Store.SecurityPending(ctx, hostIDs(scoped))
+		data["Hosts"] = hostsTable{Rows: filterHosts(withSecurity(hostItems(scoped), sec), q, time.Now()), Q: q}
 		data["HostFilters"] = hostFilters
 	case "summary":
-		data["Active"], data["Waiting"] = s.activeJobs(ctx), s.Runner.Waiting()
+		active, recent := s.activity(ctx)
+		data["Active"], data["Recent"], data["Waiting"] = active, recent, s.Runner.Waiting()
 		x := exposureRollup(hosts)
 		for i := range x.Top {
 			if tr := s.historyTrends(ctx, []string{x.Top[i].ID}); tr != nil {
 				x.Top[i].Spark = tr.Score.Spark
 			}
 		}
-		data["X"], data["Trend"] = x, s.historyTrends(ctx, hostIDs(scoped))
+		ids := hostIDs(scoped)
+		tr := s.historyTrends(ctx, ids)
+		sec, _ := s.Store.SecurityPending(ctx, ids)
+		jobs, _ := s.Store.Jobs(ctx, "", 500)
+		data["X"], data["Shares"] = x, shares(x)
+		data["KPIs"] = dcKPIs(t, x, tr, sec, scoped, time.Now())
+		data["Chart"] = s.chart(ctx, ids, jobs, chartRange(r.URL.Query().Get("range")), "/")
 		data["ScoringBanner"] = s.scoringBanner(ctx)
 	case "vulns":
 		src := r.URL.Query().Get("src")
@@ -257,7 +267,8 @@ func (s *Server) activeJobs(ctx context.Context) []*store.Job {
 }
 
 func (s *Server) activeFragment(w http.ResponseWriter, r *http.Request) {
-	s.fragment(w, http.StatusOK, "ws_datacenter.html", "active", map[string]any{"Active": s.activeJobs(r.Context()), "Waiting": s.Runner.Waiting()})
+	active, recent := s.activity(r.Context())
+	s.fragment(w, http.StatusOK, "ws_datacenter.html", "active", map[string]any{"Active": active, "Recent": recent, "Waiting": s.Runner.Waiting()})
 }
 
 func (s *Server) syncInventory(w http.ResponseWriter, r *http.Request) {
@@ -482,7 +493,20 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.Scan != nil {
 		data["HX"] = risk.ParseExposure(h.Scan.Exposure)
-		data["Trend"] = s.historyTrends(ctx, []string{h.ID})
+		tr := s.historyTrends(ctx, []string{h.ID})
+		data["Trend"] = tr
+		sec, _ := s.Store.SecurityPending(ctx, []string{h.ID})
+		data["KPIs"] = hostKPIs(h, tr, sec[h.ID], time.Now())
+		if sel == "summary" {
+			jobs, _ := s.Store.Jobs(ctx, h.ID, 200)
+			days := chartRange(r.URL.Query().Get("range"))
+			data["Chart"] = s.chart(ctx, []string{h.ID}, jobs, days, "/hosts/"+h.ID)
+			rows, _ := s.Store.HostDays(ctx, h.ID, store.Day(time.Now().AddDate(0, 0, -(days-1))))
+			data["Changes"] = bandChanges(rows, jobs)
+		}
+	}
+	if isNode {
+		data["NodeKPIs"] = nodeKPIs(h, len(guests), roll)
 	}
 	switch sel {
 	case "snapshots":

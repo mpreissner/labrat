@@ -152,3 +152,35 @@ func TestOSVCache(t *testing.T) {
 		t.Errorf("stale entry returned %+v", got)
 	}
 }
+
+func TestSecurityPending(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	now := time.Now()
+	day := func(ago int) string { return Day(now.AddDate(0, 0, -ago)) }
+	for _, d := range []HostDay{
+		{HostID: "lxc/a", Day: day(5), Security: 2},
+		{HostID: "lxc/a", Day: day(4), Security: 0},
+		{HostID: "lxc/a", Day: day(3), Security: 1},
+		{HostID: "lxc/a", Day: day(1), Security: 3},
+		{HostID: "vm/b", Day: day(2), Security: 4},
+		{HostID: "vm/b", Day: day(1), Security: 0},
+	} {
+		if _, err := st.UpsertHostDay(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := st.SecurityPending(ctx, []string{"lxc/a", "vm/b", "vm/none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := got["lxc/a"]; a.Count != 3 || a.Since != day(3) {
+		t.Errorf("a = %+v, want 3 since %s", a, day(3))
+	}
+	if b := got["vm/b"]; b.Count != 0 || b.Since != "" {
+		t.Errorf("b = %+v", b)
+	}
+	if _, ok := got["vm/none"]; ok || len(got) != 2 {
+		t.Errorf("got %+v", got)
+	}
+}

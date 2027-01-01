@@ -77,3 +77,24 @@
 </table>{{end}}
 
 {{define "cclass"}}{{if eq .UpdateClass "off-the-shelf"}}<span class="badge" title="{{.ClassReason}}">off-the-shelf</span>{{else if eq .UpdateClass "pinned"}}<span class="badge" title="{{.ClassReason}}">pinned</span>{{else if eq .UpdateClass "custom"}}<span class="badge st-degraded" title="{{.ClassReason}}">custom</span>{{else}}<span class="badge" title="{{.ClassReason}}">unknown</span>{{end}}{{end}}
+
+{{define "kpis"}}{{if .}}<section class="kpis">{{range .}}
+  <a class="kpi{{with .Level}} k-{{.}}{{end}}" href="{{.Href}}">
+    <span class="kpi-head"><span class="kpi-label">{{.Label}}</span>{{with .Flag}}<span class="pill">{{.}}</span>{{end}}</span>
+    <b class="kpi-value">{{.Value}}</b>
+    {{with .Sub}}<span class="kpi-sub">{{.}}</span>{{end}}
+    {{with .Trend}}{{template "trend" .}}{{end}}
+  </a>{{end}}
+</section>{{end}}{{end}}
+
+{{define "chartcard"}}{{with .}}
+<section class="card chart span3">
+  <header class="card-head"><h2>Exposure trend</h2>
+    <nav class="seg" aria-label="Range"><a href="{{.Href30}}" {{if eq .Days 30}}class="on" aria-current="true"{{end}}>30d</a><a href="{{.Href90}}" {{if eq .Days 90}}class="on" aria-current="true"{{end}}>90d</a></nav>
+  </header>
+  {{if .SVG}}{{.SVG}}
+  <p class="legend"><span><i class="sw s-os"></i>OS packages ≈{{xp .OS}}</span><span><i class="sw s-ctr"></i>Containers ≈{{xp .Ctr}}</span><span><i class="sw-line"></i>band thresholds</span><span>▲ patch jobs</span></p>
+  {{else if .HasHistory}}<p class="empty">One day of history so far. The chart fills in as daily scans run.</p>
+  {{else}}<p class="empty">No history yet. Scans record a row each day; the chart starts after the next scan.</p>{{end}}
+</section>
+{{end}}{{end}}

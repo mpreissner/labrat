@@ -88,7 +88,7 @@ func TestListFilters(t *testing.T) {
 		path      string
 		want, not []string
 	}{
-		{"/", []string{`<a class="tile" href="/?tab=hosts&amp;f=reboot">`, `href="/?tab=vulns&amp;kev=1"`}, []string{`<div class="tile`}},
+		{"/", []string{`href="/?tab=hosts&amp;f=reboot"`, `href="/?tab=vulns&amp;kev=1"`, `<a class="kpi`}, []string{`class="tile`}},
 		{"/?tab=hosts", []string{"web01", "pve1", `href="/?tab=hosts&amp;sort=exposure"`}, nil},
 		{"/?tab=hosts&f=reboot", []string{"web01"}, []string{">pve1<"}},
 		{"/?tab=hosts&f=unscanned", []string{">pve1<"}, []string{">web01<"}},

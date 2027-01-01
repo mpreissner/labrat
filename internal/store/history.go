@@ -399,3 +399,54 @@ func (s *Store) PutOSVCache(ctx context.Context, eco string, res map[OSVKey][]st
 	}
 	return tx.Commit()
 }
+
+// SecPending is a host's pending security updates at its latest daily row:
+// how many, and Since, the first day of the unbroken run of days on which it
+// had any ("" when Count is 0).
+type SecPending struct {
+	Count int
+	Since string
+}
+
+// SecurityPending returns the pending security updates of hostIDs that have
+// history.
+func (s *Store) SecurityPending(ctx context.Context, hostIDs []string) (map[string]SecPending, error) {
+	out := map[string]SecPending{}
+	if len(hostIDs) == 0 {
+		return out, nil
+	}
+	in := "?" + strings.Repeat(",?", len(hostIDs)-1)
+	args := make([]any, len(hostIDs))
+	for i, id := range hostIDs {
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT host_id,day,security FROM host_daily WHERE host_id IN (`+in+`) ORDER BY host_id, day DESC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	done := map[string]bool{} // the host's run has ended
+	for rows.Next() {
+		var id, day string
+		var n int
+		if err := rows.Scan(&id, &day, &n); err != nil {
+			return nil, err
+		}
+		p, seen := out[id]
+		switch {
+		case !seen:
+			p.Count = n
+			if n > 0 {
+				p.Since = day
+			}
+			done[id] = n == 0
+		case done[id]:
+		case n > 0:
+			p.Since = day
+		default:
+			done[id] = true
+		}
+		out[id] = p
+	}
+	return out, rows.Err()
+}

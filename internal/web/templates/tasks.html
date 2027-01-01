@@ -26,6 +26,7 @@
     {{with .Job.Snapshot}}<div><dt>Snapshot</dt><dd><code>{{.}}</code></dd></div>{{end}}
   </dl>
   {{with .Job.Error}}<div class="flash {{if eq $.Job.Status "degraded"}}warn{{else}}err{{end}}">{{.}}</div>{{end}}
+  {{if .CanRollBack}}<form method="post" action="/hosts/{{.Job.HostID}}/containers-rollback" class="inline" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML" hx-confirm="Put back the images this update replaced and recreate those containers?"><input type="hidden" name="from_job" value="{{.Job.ID}}"><button class="danger">Roll back containers</button></form>{{end}}
   <pre class="log">{{range .Logs}}<span class="t">{{ts .TS}}</span> {{.Line}}
 {{else}}waiting for worker…{{end}}</pre>
 </div>

@@ -102,7 +102,7 @@ func (s *Server) apiHostAction(w http.ResponseWriter, r *http.Request) {
 		apiError(w, errors.New("invalid JSON body"))
 		return
 	}
-	if kind == patch.KindApply && body.NoSnapshot && !body.AckNoSnapshot {
+	if needsSnapshotAck(kind) && body.NoSnapshot && !body.AckNoSnapshot {
 		apiError(w, errors.New("no_snapshot requires ack_no_snapshot: true"))
 		return
 	}

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
@@ -55,6 +56,12 @@ CREATE TABLE IF NOT EXISTS containers (
   PRIMARY KEY (scan_id, id)
 );
 CREATE INDEX IF NOT EXISTS containers_image ON containers(image_id);
+-- Containers kept out of updates, by name: a recreated container gets a new ID.
+CREATE TABLE IF NOT EXISTS container_exclusions (
+  host_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  PRIMARY KEY (host_id, name)
+);
 `
 
 // ContainerImage is an image's metadata as the host reported it.
@@ -63,14 +70,18 @@ type ContainerImage struct {
 	RepoTags    []string
 	RepoDigests []string
 	Platform    string
+	Created     string
+	BaseName    string
+	BaseDigest  string
 }
 
 // PutImages records images seen in a scan.
 func (s *Store) PutImages(ctx context.Context, imgs []ContainerImage) error {
 	for _, im := range imgs {
-		_, err := s.db.ExecContext(ctx, `INSERT INTO container_images(id,repo_tags,repo_digests,platform,seen_at) VALUES(?,?,?,?,?)
-			ON CONFLICT(id) DO UPDATE SET repo_tags=excluded.repo_tags,repo_digests=excluded.repo_digests,platform=excluded.platform,seen_at=excluded.seen_at`,
-			im.ID, mustJSON(nonNil(im.RepoTags)), mustJSON(nonNil(im.RepoDigests)), im.Platform, now())
+		_, err := s.db.ExecContext(ctx, `INSERT INTO container_images(id,repo_tags,repo_digests,platform,created,base_name,base_digest,seen_at) VALUES(?,?,?,?,?,?,?,?)
+			ON CONFLICT(id) DO UPDATE SET repo_tags=excluded.repo_tags,repo_digests=excluded.repo_digests,platform=excluded.platform,
+			created=excluded.created,base_name=excluded.base_name,base_digest=excluded.base_digest,seen_at=excluded.seen_at`,
+			im.ID, mustJSON(nonNil(im.RepoTags)), mustJSON(nonNil(im.RepoDigests)), im.Platform, im.Created, im.BaseName, im.BaseDigest, now())
 		if err != nil {
 			return err
 		}
@@ -243,17 +254,29 @@ type Container struct {
 	// Escape lists the runtime settings that let a breakout reach the host:
 	// privileged, pid-host, net-host, docker-sock, cap-sys-admin.
 	Escape []string `json:"escape,omitempty"`
+	// Update class (off-the-shelf, pinned, custom, unknown) and why.
+	UpdateClass  string   `json:"update_class,omitempty"`
+	ClassReason  string   `json:"class_reason,omitempty"`
+	ComposeDir   string   `json:"compose_dir,omitempty"`
+	ComposeFiles []string `json:"compose_files,omitempty"`
+	// ComposeMissing: a compose file is gone, so the container is a leftover.
+	ComposeMissing bool `json:"compose_missing,omitempty"`
+	OptOut         bool `json:"opt_out,omitempty"` // labeled labrat.update=false
+	// BaseMoved: the image's OCI base image has been updated upstream.
+	BaseMoved bool `json:"base_moved,omitempty"`
 	// image analysis (on read)
-	ImageOS   string         `json:"image_os,omitempty"`
-	SBOMNote  string         `json:"sbom_note,omitempty"`
-	ScanError string         `json:"scan_error,omitempty"`
-	Scanned   bool           `json:"scanned"`
-	MatchedAt int64          `json:"matched_at,omitempty"`
-	Counts    map[string]int `json:"counts"` // by severity
-	Fixable   int            `json:"fixable"`
-	KEV       int            `json:"kev"`
-	VulnTotal int            `json:"vuln_total"`
-	MaxCVSS   float64        `json:"max_cvss"`
+	ImageCreated string         `json:"image_created,omitempty"`
+	BaseName     string         `json:"base_name,omitempty"`
+	ImageOS      string         `json:"image_os,omitempty"`
+	SBOMNote     string         `json:"sbom_note,omitempty"`
+	ScanError    string         `json:"scan_error,omitempty"`
+	Scanned      bool           `json:"scanned"`
+	MatchedAt    int64          `json:"matched_at,omitempty"`
+	Counts       map[string]int `json:"counts"` // by severity
+	Fixable      int            `json:"fixable"`
+	KEV          int            `json:"kev"`
+	VulnTotal    int            `json:"vuln_total"`
+	MaxCVSS      float64        `json:"max_cvss"`
 }
 
 // PutContainers records the containers a scan found.
@@ -264,9 +287,11 @@ func (s *Store) PutContainers(ctx context.Context, scanID int64, cs []Container)
 	}
 	defer tx.Rollback()
 	for _, c := range cs {
-		_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO containers(scan_id,id,name,image_ref,image_id,state,project,service,update_status,remote_digest,update_detail,escape_flags)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, scanID, c.ID, c.Name, c.ImageRef, c.ImageID, c.State, c.Project, c.Service,
-			c.UpdateStatus, c.RemoteDigest, c.UpdateDetail, strings.Join(c.Escape, ","))
+		_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO containers(scan_id,id,name,image_ref,image_id,state,project,service,update_status,remote_digest,update_detail,escape_flags,
+			update_class,class_reason,compose_dir,compose_files,compose_missing,opt_out,base_moved)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, scanID, c.ID, c.Name, c.ImageRef, c.ImageID, c.State, c.Project, c.Service,
+			c.UpdateStatus, c.RemoteDigest, c.UpdateDetail, strings.Join(c.Escape, ","),
+			c.UpdateClass, c.ClassReason, c.ComposeDir, mustJSON(nonNil(c.ComposeFiles)), b2i(c.ComposeMissing), b2i(c.OptOut), b2i(c.BaseMoved))
 		if err != nil {
 			return err
 		}
@@ -278,6 +303,7 @@ func (s *Store) PutContainers(ctx context.Context, scanID int64, cs []Container)
 // counts, sorted by compose project then name.
 func (s *Store) Containers(ctx context.Context, scanID int64) ([]Container, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT c.id,c.name,c.image_ref,c.image_id,c.state,c.project,c.service,c.update_status,c.remote_digest,c.update_detail,c.escape_flags,
+		c.update_class,c.class_reason,c.compose_dir,c.compose_files,c.compose_missing,c.opt_out,c.base_moved,COALESCE(i.created,''),COALESCE(i.base_name,''),
 		COALESCE(i.os,''),COALESCE(i.sbom_note,''),COALESCE(NULLIF(i.match_error,''),i.sbom_error,''),COALESCE(i.matched_at,0)
 		FROM containers c LEFT JOIN container_images i ON i.id=c.image_id WHERE c.scan_id=?`, scanID)
 	if err != nil {
@@ -286,9 +312,10 @@ func (s *Store) Containers(ctx context.Context, scanID int64) ([]Container, erro
 	var out []Container
 	for rows.Next() {
 		var c Container
-		var escape string
+		var escape, files string
 		if err := rows.Scan(&c.ID, &c.Name, &c.ImageRef, &c.ImageID, &c.State, &c.Project, &c.Service, &c.UpdateStatus, &c.RemoteDigest,
-			&c.UpdateDetail, &escape, &c.ImageOS, &c.SBOMNote, &c.ScanError, &c.MatchedAt); err != nil {
+			&c.UpdateDetail, &escape, &c.UpdateClass, &c.ClassReason, &c.ComposeDir, &files, &c.ComposeMissing, &c.OptOut, &c.BaseMoved,
+			&c.ImageCreated, &c.BaseName, &c.ImageOS, &c.SBOMNote, &c.ScanError, &c.MatchedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -297,6 +324,7 @@ func (s *Store) Containers(ctx context.Context, scanID int64) ([]Container, erro
 		if escape != "" {
 			c.Escape = strings.Split(escape, ",")
 		}
+		_ = json.Unmarshal([]byte(files), &c.ComposeFiles)
 		out = append(out, c)
 	}
 	rows.Close()
@@ -346,5 +374,60 @@ func (s *Store) Containers(ctx context.Context, scanID int64) ([]Container, erro
 func (s *Store) PruneImages(ctx context.Context, olderThan time.Duration) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM container_images WHERE seen_at<? AND id NOT IN (SELECT image_id FROM containers)`,
 		time.Now().Add(-olderThan).Unix())
+	return err
+}
+
+// ContainerExcluded reports whether a container is kept out of updates.
+func (s *Store) ContainerExcluded(ctx context.Context, hostID, name string) bool {
+	var n int
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM container_exclusions WHERE host_id=? AND name=?`, hostID, name).Scan(&n)
+	return n > 0
+}
+
+// ContainerExclusions returns the names of a host's excluded containers.
+func (s *Store) ContainerExclusions(ctx context.Context, hostID string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT name FROM container_exclusions WHERE host_id=?`, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		out[n] = true
+	}
+	return out, rows.Err()
+}
+
+// AllContainerExclusions lists every exclusion as "host_id name" pairs,
+// sorted, for the settings page.
+func (s *Store) AllContainerExclusions(ctx context.Context) ([][2]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT host_id,name FROM container_exclusions ORDER BY host_id,name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out [][2]string
+	for rows.Next() {
+		var p [2]string
+		if err := rows.Scan(&p[0], &p[1]); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// SetContainerExcluded adds or removes a container's exclusion.
+func (s *Store) SetContainerExcluded(ctx context.Context, hostID, name string, excluded bool) error {
+	var err error
+	if excluded {
+		_, err = s.db.ExecContext(ctx, `INSERT OR IGNORE INTO container_exclusions(host_id,name) VALUES(?,?)`, hostID, name)
+	} else {
+		_, err = s.db.ExecContext(ctx, `DELETE FROM container_exclusions WHERE host_id=? AND name=?`, hostID, name)
+	}
 	return err
 }

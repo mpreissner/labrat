@@ -220,6 +220,15 @@ type Container struct {
 	Service  string // compose service
 	// Escape lists runtime settings that let a breakout reach the host.
 	Escape []string
+	// ComposeDir and ComposeFiles come from compose's labels: the project
+	// directory and its config files (comma-separated in the label).
+	ComposeDir   string
+	ComposeFiles []string
+	// ComposeMissing is true when a compose file no longer exists on the
+	// host: the project was deleted and the container is left over.
+	ComposeMissing bool
+	// UpdateLabel is the labrat.update label: "false" opts out.
+	UpdateLabel string
 }
 
 // Image is one image used by a container.
@@ -228,6 +237,10 @@ type Image struct {
 	RepoTags    []string
 	RepoDigests []string
 	Platform    string
+	Created     string // RFC 3339
+	// BaseName and BaseDigest are the OCI base-image labels, if set.
+	BaseName   string
+	BaseDigest string
 }
 
 func (r *Result) OSID() string        { return r.OS["ID"] }
@@ -434,7 +447,7 @@ func ParseContainers(lines []string) ([]Container, string) {
 		if len(f) < 5 || !strings.HasPrefix(f[3], "sha256:") {
 			continue
 		}
-		for len(f) < 12 {
+		for len(f) < 15 {
 			f = append(f, "")
 		}
 		for i := range f {
@@ -445,7 +458,9 @@ func ParseContainers(lines []string) ([]Container, string) {
 		out = append(out, Container{
 			ID: f[0], Name: strings.TrimPrefix(f[1], "/"), ImageRef: f[2], ImageID: f[3],
 			State: f[4], Project: f[5], Service: f[6],
-			Escape: escapeFlags(f[7], f[8], f[9], f[10], f[11]),
+			Escape:     escapeFlags(f[7], f[8], f[9], f[10], f[11]),
+			ComposeDir: f[12], ComposeFiles: splitComma(f[13]), UpdateLabel: strings.TrimSpace(f[14]),
+			ComposeMissing: len(f) > 15 && strings.TrimSpace(f[15]) == "0",
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -507,10 +522,26 @@ func ParseImages(lines []string) []Image {
 		im := Image{ID: f[0]}
 		_ = json.Unmarshal([]byte(f[1]), &im.RepoTags)
 		_ = json.Unmarshal([]byte(f[2]), &im.RepoDigests)
-		if len(f) > 3 {
-			im.Platform = f[3]
+		for len(f) < 7 {
+			f = append(f, "")
 		}
+		for i := range f {
+			if f[i] == "<no value>" {
+				f[i] = ""
+			}
+		}
+		im.Platform, im.Created, im.BaseName, im.BaseDigest = f[3], f[4], f[5], f[6]
 		out = append(out, im)
+	}
+	return out
+}
+
+func splitComma(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
 	}
 	return out
 }

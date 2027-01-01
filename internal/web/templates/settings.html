@@ -83,8 +83,16 @@
       </select>
     </label>
     <label>Trivy image run on hosts<input name="trivy_image" value="{{.TrivyImg}}" placeholder="{{.TrivyDef}}"></label>
+    <label>Your own registry namespaces, one per line
+      <textarea name="own_namespaces" rows="3" placeholder="ghcr.io/you&#10;registry.lab.example/team">{{.OwnNS}}</textarea>
+    </label>
+    <p class="muted small">Images under these namespaces, and images with no registry, are custom builds: labrat never updates them in place and warns when they need a rebuild. Other images pulled by tag can be updated from the host's Containers tab.</p>
     <button class="primary">Save</button>
   </form>
+  {{with .CExcl}}
+  <h3>Excluded from container updates</h3>
+  <table class="grid"><tbody>{{range .}}<tr><td><a href="/hosts/{{index . 0}}?tab=containers">{{index . 0}}</a></td><td>{{index . 1}}</td><td><form method="post" action="/settings/container-include" class="inline"><input type="hidden" name="host_id" value="{{index . 0}}"><input type="hidden" name="name" value="{{index . 1}}"><button>Include</button></form></td></tr>{{end}}</tbody></table>
+  {{end}}
 </section>
 
 <section class="card">

@@ -57,11 +57,30 @@ type Options struct {
 	Set      string   `json:"set,omitempty"`
 	Packages []string `json:"packages,omitempty"`
 	ScanID   int64    `json:"scan_id,omitempty"`
+	// Containers are a container job's containers, frozen from ScanID.
+	// AllEligible asks a container update for every container eligible for
+	// a bulk update. RemoveImages also removes a removed container's image
+	// when nothing else uses it. FromJob is the update a container rollback
+	// undoes.
+	Containers   []ContainerChange `json:"containers,omitempty"`
+	AllEligible  bool              `json:"all_eligible,omitempty"`
+	RemoveImages bool              `json:"remove_images,omitempty"`
+	FromJob      int64             `json:"from_job,omitempty"`
 }
 
 // Summary describes an apply's patch set for job lists: "security, 12
 // packages". It is empty for a full upgrade.
 func (o Options) Summary() string {
+	switch {
+	case o.FromJob != 0:
+		return fmt.Sprintf("from job %d", o.FromJob)
+	case o.AllEligible:
+		return "all eligible"
+	case len(o.Containers) == 1:
+		return o.Containers[0].Name
+	case len(o.Containers) > 1:
+		return fmt.Sprintf("%d containers", len(o.Containers))
+	}
 	if o.Set == "" || o.Set == store.SetAll {
 		return ""
 	}
@@ -211,6 +230,20 @@ func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options)
 		if h.Kind == "node" {
 			return 0, errors.New("proxmox nodes cannot be rolled back")
 		}
+	case KindContainerUpdate, KindContainerRemove:
+		if !h.InScope() {
+			return 0, errors.New("host is out of scope")
+		}
+		if err := r.freezeContainers(ctx, h, kind, &opts); err != nil {
+			return 0, err
+		}
+	case KindContainerRollback:
+		if !h.InScope() {
+			return 0, errors.New("host is out of scope")
+		}
+		if err := r.checkRollbackSource(ctx, h, &opts); err != nil {
+			return 0, err
+		}
 	default:
 		return 0, fmt.Errorf("unknown job kind %q", kind)
 	}
@@ -333,7 +366,7 @@ func (r *Runner) run(ctx context.Context, id int64) {
 			cancel()
 		}()
 	}
-	if j.Kind == KindApply || j.Kind == KindRollback {
+	if j.Kind == KindApply || j.Kind == KindRollback || IsContainerKind(j.Kind) {
 		h, err := r.Store.Host(ctx, j.HostID)
 		if err == nil {
 			isNode := h.Kind == "node"
@@ -366,6 +399,12 @@ func (r *Runner) run(ctx context.Context, id int64) {
 			err = r.rollback(ctx, j, h, opts)
 		case KindReview:
 			err = r.review(ctx, id, h.ID, opts)
+		case KindContainerUpdate:
+			err = r.containerUpdate(ctx, j, h, opts)
+		case KindContainerRollback:
+			err = r.containerRollback(ctx, j, h, opts)
+		case KindContainerRemove:
+			err = r.containerRemove(ctx, j, h, opts)
 		default:
 			err = fmt.Errorf("unknown job kind %q", j.Kind)
 		}
@@ -653,23 +692,8 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 		}
 	}
 
-	// Snapshot.
-	switch {
-	case h.Kind == "node":
-		r.logf(ctx, j.ID, "proxmox node: no snapshot possible, proceeding as confirmed")
-	case opts.NoSnapshot:
-		r.logf(ctx, j.ID, "snapshot skipped by request")
-	default:
-		name := SnapshotPrefix + time.Now().UTC().Format("20060102150405")
-		r.logf(ctx, j.ID, "creating snapshot %s", name)
-		sctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-		err := r.PVE.CreateSnapshot(sctx, h.Kind, h.Node, h.VMID, name, "labrat pre-patch snapshot (job "+strconv.FormatInt(j.ID, 10)+")")
-		cancel()
-		if err != nil {
-			return fmt.Errorf("snapshot failed, nothing was changed: %w", err)
-		}
-		_ = r.Store.SetJobSnapshot(ctx, j.ID, name)
-		r.pruneSnapshots(ctx, j.ID, h, name)
+	if err := r.snapshot(ctx, j, h, opts, "pre-patch"); err != nil {
+		return err
 	}
 
 	// Apply.
@@ -731,6 +755,33 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 		return degraded("services failing after patch: %s%s", strings.Join(newly, ", "), r.rollbackHint(ctx, j.ID))
 	}
 	r.logf(ctx, j.ID, "health check passed; %d updates still pending", len(post.Updates))
+	return nil
+}
+
+// snapshot takes the pre-change guest snapshot, unless the host is a node
+// or the request skipped it, and prunes old labrat snapshots.
+func (r *Runner) snapshot(ctx context.Context, j *store.Job, h *store.Host, opts Options, what string) error {
+	switch {
+	case h.Kind == "node":
+		r.logf(ctx, j.ID, "proxmox node: no snapshot possible, proceeding as confirmed")
+		return nil
+	case opts.NoSnapshot:
+		r.logf(ctx, j.ID, "snapshot skipped by request")
+		return nil
+	}
+	if r.PVE == nil {
+		return errors.New("proxmox API is not configured")
+	}
+	name := SnapshotPrefix + time.Now().UTC().Format("20060102150405")
+	r.logf(ctx, j.ID, "creating snapshot %s", name)
+	sctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	err := r.PVE.CreateSnapshot(sctx, h.Kind, h.Node, h.VMID, name, "labrat "+what+" snapshot (job "+strconv.FormatInt(j.ID, 10)+")")
+	cancel()
+	if err != nil {
+		return fmt.Errorf("snapshot failed, nothing was changed: %w", err)
+	}
+	_ = r.Store.SetJobSnapshot(ctx, j.ID, name)
+	r.pruneSnapshots(ctx, j.ID, h, name)
 	return nil
 }
 

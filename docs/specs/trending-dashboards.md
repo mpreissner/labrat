@@ -1,6 +1,6 @@
 # Trending, honest scoring and an enterprise-ready console
 
-Status: draft 2027-01-01, awaiting approval. Target: 0.2.0.
+Status: approved 2027-01-01. Target: 0.2.0.
 
 The owner's verdict on 0.1.1: the UI "still needs a fair bit of work". It
 should look enterprise-ready, with relevant dashboards and links that work.

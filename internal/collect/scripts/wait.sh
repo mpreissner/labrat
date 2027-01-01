@@ -6,7 +6,10 @@ while [ "$i" -lt 120 ]; do
   for c in /proc/[0-9]*/comm; do
     read -r n < "$c" 2>/dev/null || continue
     case "$n" in
-      apt|apt-get|aptitude|dpkg|unattended-upgr|dnf|yum|rpm|apk) busy="$n" ;;
+      # Ubuntu's unattended-upgrade-shutdown waits for shutdown all day; it
+      # is not an upgrade in progress.
+      unattended-upgr) grep -qa unattended-upgrade-shutdown "${c%/comm}/cmdline" 2>/dev/null || busy="$n" ;;
+      apt|apt-get|aptitude|dpkg|dnf|yum|rpm|apk) busy="$n" ;;
     esac
   done
   [ -z "$busy" ] && exit 0

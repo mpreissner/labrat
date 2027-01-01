@@ -30,6 +30,9 @@ var applyPS1 string
 //go:embed scripts/failed.sh
 var failedSH string
 
+//go:embed scripts/detach.sh
+var detachSH string
+
 //go:embed scripts/failed.ps1
 var failedPS1 string
 
@@ -42,12 +45,18 @@ const failedMarker = "#@@FAILED@@\n"
 // partial apply (empty for a full upgrade).
 const packagesMarker = "#@@PACKAGES@@\n"
 
+// applyMarker in the apply wrapper is replaced by the Linux apply script.
+const applyMarker = "#@@APPLY@@\n"
+
 func init() {
 	if !strings.Contains(scanSH, failedMarker) || !strings.Contains(scanPS1, failedMarker) {
 		panic("collect: scan script lacks the failed-services marker")
 	}
 	if !strings.Contains(applySH, packagesMarker) || !strings.Contains(applyPS1, packagesMarker) {
 		panic("collect: apply script lacks the packages marker")
+	}
+	if !strings.Contains(detachSH, applyMarker) || strings.Contains(applySH, "\nLABRAT_APPLY_EOF") || !strings.HasSuffix(applySH, "\n") {
+		panic("collect: apply wrapper cannot hold the apply script")
 	}
 	scanSH = strings.Replace(scanSH, failedMarker, failedSH, 1)
 	scanPS1 = strings.Replace(scanPS1, failedMarker, failedPS1, 1)
@@ -124,7 +133,8 @@ func ApplyScript(windows bool, packages []string) (string, error) {
 		}
 		return strings.Replace(applyPS1, packagesMarker, "$labratPackages = @("+strings.Join(quoted, ",")+")\n", 1), nil
 	}
-	return strings.Replace(applySH, packagesMarker, "LABRAT_PACKAGES='"+strings.Join(args, " ")+"'\n", 1), nil
+	body := strings.Replace(applySH, packagesMarker, "LABRAT_PACKAGES='"+strings.Join(args, " ")+"'\n", 1)
+	return strings.Replace(detachSH, applyMarker, body, 1), nil
 }
 
 // WaitScript waits up to ten minutes for a running package manager to exit,

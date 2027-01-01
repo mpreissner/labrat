@@ -1,6 +1,8 @@
 package collect
 
 import (
+	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -296,6 +298,19 @@ func TestFailedScriptShared(t *testing.T) {
 	if !strings.Contains(failedPS1, "TriggerInfo") || !strings.Contains(failedPS1, "ExitCode<>0") {
 		t.Fatal("windows check should skip trigger-start and cleanly stopped services")
 	}
+	const filter = `$2 != "not-found" {print $1}`
+	if !strings.Contains(failedSH, filter) {
+		t.Fatal("linux check should skip failed units whose unit file was removed")
+	}
+	if awk, err := exec.LookPath("awk"); err == nil {
+		in := "wtmpdb-rotate.timer not-found failed failed wtmpdb-rotate.timer\nnginx.service loaded failed failed A high performance web server\n"
+		cmd := exec.Command(awk, filter)
+		cmd.Stdin = strings.NewReader(in)
+		out, err := cmd.Output()
+		if err != nil || strings.TrimSpace(string(out)) != "nginx.service" {
+			t.Fatalf("awk filter = %q, %v", out, err)
+		}
+	}
 	got := ParseFailed("W32Time\r\nCDPSvc\r\n\r\n")
 	if strings.Join(got, ",") != "CDPSvc,W32Time" {
 		t.Fatalf("ParseFailed = %v", got)
@@ -357,5 +372,33 @@ func TestParseDnfCheckUpdateDedupes(t *testing.T) {
 	}
 	if strings.Join(names, ",") != "crypto-policies.noarch,glibc.x86_64,glibc.i686" {
 		t.Fatalf("updates = %v", names)
+	}
+}
+
+// The apply script runs inside the detach wrapper, which passes the inner
+// script's output and exit code through.
+func TestApplyScriptDetached(t *testing.T) {
+	s, err := ApplyScript(false, []string{"openssl"})
+	if err != nil || !strings.HasPrefix(s, detachSH[:strings.Index(detachSH, applyMarker)]) || !strings.Contains(s, "labrat apply") || strings.Contains(s, applyMarker) {
+		t.Fatalf("apply script not wrapped: %v", err)
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	wrapped := strings.Replace(detachSH, applyMarker, "echo inner \"$0\"\nexit 3\n", 1)
+	cmd := exec.Command("sh", "-s")
+	cmd.Stdin = strings.NewReader(wrapped)
+	out, err := cmd.Output()
+	var ee *exec.ExitError
+	if !errors.As(err, &ee) || ee.ExitCode() != 3 || !strings.Contains(string(out), "inner") {
+		t.Fatalf("wrapper run = %q, %v; want the inner output and exit 3", out, err)
+	}
+}
+
+// Ubuntu's unattended-upgrade-shutdown idles all day and must not count as a
+// package manager at work.
+func TestWaitScriptIgnoresShutdownHelper(t *testing.T) {
+	if !strings.Contains(WaitScript(), "unattended-upgrade-shutdown") {
+		t.Error("wait script treats unattended-upgrade-shutdown as busy")
 	}
 }

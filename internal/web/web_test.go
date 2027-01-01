@@ -23,6 +23,12 @@ import (
 
 func newTestServer(t *testing.T) (*httptest.Server, *store.Store, *http.Client) {
 	t.Helper()
+	ts, st, c, _ := newTestServerRunner(t)
+	return ts, st, c
+}
+
+func newTestServerRunner(t *testing.T) (*httptest.Server, *store.Store, *http.Client, *patch.Runner) {
+	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "t.db"))
 	if err != nil {
@@ -49,7 +55,7 @@ func newTestServer(t *testing.T) (*httptest.Server, *store.Store, *http.Client) 
 
 	jar := &cookieJar{}
 	c := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return ts, st, c
+	return ts, st, c, rn
 }
 
 func seed(t *testing.T, st *store.Store) {
@@ -162,7 +168,7 @@ func TestAuthAndPages(t *testing.T) {
 		"/hosts/qemu/101?tab=containers": {"proxy", "edge / proxy", "newer image", "1 critical", "1 low", "1 of 2 fixed upstream"},
 		"/hosts/node/pve1":               {"pve1"},
 		"/hosts/lxc/200":                 {"appliance"},
-		"/jobs":                          {"web01"},
+		"/jobs":                          {"web01", `href="/?tab=hosts"`, `href="/?tab=vulns"`},
 		"/jobs/1":                        {`data-open-job="1"`, "degraded"},
 		"/jobs/1/log":                    {"hello &lt;world&gt;"},
 		"/settings":                      {"ssh-ed25519", "Container scanning", "mirror.gcr.io/aquasec/trivy"},
@@ -696,7 +702,7 @@ func TestContainerBumpUI(t *testing.T) {
 }
 
 func TestSelfGuardUI(t *testing.T) {
-	ts, st, c := newTestServer(t)
+	ts, st, c, rn := newTestServerRunner(t)
 	ctx := context.Background()
 	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
 
@@ -704,6 +710,19 @@ func TestSelfGuardUI(t *testing.T) {
 	if !strings.Contains(body, "labrat has not found its own host yet") {
 		t.Error("settings lacks the not-found notice")
 	}
+	// Detection without an override shows in the select.
+	if err := st.SetSetting(ctx, patch.SettingSelfHost, "qemu/101"); err != nil {
+		t.Fatal(err)
+	}
+	rn.LoadSelf(ctx)
+	_, body = get(t, c, ts.URL+"/settings")
+	if !strings.Contains(body, "detected: web01 (qemu/101)") {
+		t.Error("settings select does not show the detected host")
+	}
+	if err := st.SetSetting(ctx, patch.SettingSelfHost, ""); err != nil {
+		t.Fatal(err)
+	}
+	rn.LoadSelf(ctx)
 	r := post(t, c, ts, "/settings/self", url.Values{"self_host": {"node/pve1"}}, ts.URL)
 	if loc := r.Header.Get("Location"); !strings.Contains(loc, "err=") {
 		t.Errorf("node as labrat's host redirected to %q", loc)

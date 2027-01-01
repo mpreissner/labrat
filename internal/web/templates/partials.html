@@ -1,6 +1,6 @@
 {{define "status"}}<span class="badge st-{{.}}">{{.}}</span>{{end}}
 {{define "band"}}<span class="badge b-{{band .}}">{{.}}</span>{{end}}
-{{define "jobrow"}}<tr>
+{{define "jobrow"}}<tr data-job="{{.ID}}">
   <td data-l="Job"><a href="/jobs/{{.ID}}">#{{.ID}}</a></td>
   <td data-l="Host"><a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a></td>
   <td data-l="Kind">{{.Kind}}{{with optsummary .Options}} <span class="muted small">({{.}})</span>{{end}}</td>
@@ -9,3 +9,64 @@
   <td data-l="Took">{{dur .StartedAt .FinishedAt}}</td>
   <td data-l="Detail" class="wrap">{{with .Snapshot}}<code>{{.}}</code> {{end}}{{.Error}}</td>
 </tr>{{end}}
+
+{{define "jobstable"}}{{if .}}<table class="grid">
+<thead><tr><th>Job</th><th>Host</th><th>Kind</th><th>Status</th><th>Created</th><th>Took</th><th>Detail</th></tr></thead>
+<tbody>{{range .}}{{template "jobrow" .}}{{end}}</tbody>
+</table>{{else}}<p class="muted">No jobs yet.</p>{{end}}{{end}}
+
+{{define "vulnstable"}}{{if .}}
+<table class="grid">
+<thead><tr><th>ID</th><th>Score</th><th>KEV</th><th>EPSS</th><th>Packages</th><th>Status</th><th>Summary</th></tr></thead>
+<tbody>
+{{range .}}<tr>
+  <td data-l="ID"><a href="{{.URL}}" rel="noopener noreferrer" target="_blank">{{.ID}}</a>{{if .CVEs}}<div class="muted small">{{join .CVEs " "}}</div>{{end}}</td>
+  <td data-l="Score">{{if .CVSSScore}}<span class="badge sev-{{sev .CVSSScore}}">{{f1 .CVSSScore}}</span>{{else}}{{or .Severity "—"}}{{end}}</td>
+  <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">KEV</span>{{end}}</td>
+  <td data-l="EPSS">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
+  <td data-l="Packages" class="wrap small">{{join .Packages ", "}}</td>
+  <td data-l="Status">{{if eq .Status "fixed"}}<span class="badge st-ok">fixed by update</span>{{else}}<span class="badge st-degraded">open</span>{{end}}</td>
+  <td data-l="Summary" class="wrap small">{{.Summary}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{else}}<p class="muted">No known vulnerabilities.</p>{{end}}{{end}}
+
+{{define "imagevulnstable"}}
+  <table class="grid">
+  <thead><tr><th>ID</th><th>Severity</th><th>KEV</th><th>EPSS</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>Title</th></tr></thead>
+  <tbody>
+  {{range .}}<tr>
+    <td data-l="ID">{{if .URL}}<a href="{{.URL}}" rel="noopener noreferrer" target="_blank">{{.VulnID}}</a>{{else}}{{.VulnID}}{{end}}</td>
+    <td data-l="Severity"><span class="badge sev-{{if eq .Severity "unknown"}}low{{else}}{{.Severity}}{{end}}">{{.Severity}}{{if .CVSSScore}} {{f1 .CVSSScore}}{{end}}</span></td>
+    <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">KEV</span>{{end}}</td>
+    <td data-l="EPSS">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
+    <td data-l="Package" class="wrap small">{{.Pkg}}{{with .PkgType}} <span class="muted">({{.}})</span>{{end}}</td>
+    <td data-l="Installed" class="small">{{.Installed}}</td>
+    <td data-l="Fixed in" class="small">{{or .Fixed "—"}}</td>
+    <td data-l="Title" class="wrap small">{{.Title}}</td>
+  </tr>{{end}}
+  </tbody>
+  </table>
+{{end}}
+
+{{define "hoststable"}}<table class="grid hosts">
+<thead><tr><th>Host</th><th>OS</th><th>Updates</th><th>Patch risk</th><th>Vulns fixed</th><th>KEV</th><th>Max CVSS</th><th>Reboot</th><th>Scanned</th></tr></thead>
+<tbody>
+{{range .}}<tr>
+  <td data-l="Host"><a href="{{hostURL .ID}}"><b>{{.Name}}</b></a> <span class="muted">{{.ID}} · {{.Node}}</span>{{if and (ne .Status "running") (ne .Status "online")}} <span class="badge st-stopped">{{.Status}}</span>{{end}}</td>
+  {{with .Scan}}
+  <td data-l="OS">{{or .OSName .Platform}}{{if eq .Status "unsupported"}} {{template "status" "unsupported"}}{{end}}</td>
+  <td data-l="Updates">{{.UpdateCount}}</td>
+  <td data-l="Patch risk">{{template "band" .RiskBand}} <span class="muted">{{.RiskScore}}</span></td>
+  <td data-l="Vulns fixed">{{.VulnFixable}}{{if .VulnOpen}} <span class="muted">(+{{.VulnOpen}} open)</span>{{end}}</td>
+  <td data-l="KEV">{{if .VulnKEV}}<span class="badge sev-critical">{{.VulnKEV}}</span>{{else}}0{{end}}</td>
+  <td data-l="Max CVSS">{{if .MaxCVSS}}<span class="badge sev-{{sev .MaxCVSS}}">{{f1 .MaxCVSS}}</span>{{else}}—{{end}}</td>
+  <td data-l="Reboot">{{if .RebootRequired}}yes{{else}}no{{end}}{{if .FailedServices}} <span class="badge st-failed" title="{{join .FailedServices ", "}}">{{len .FailedServices}} failed</span>{{end}}</td>
+  <td data-l="Scanned">{{ago .FinishedAt}}</td>
+  {{else}}
+  <td data-l="OS" colspan="8" class="muted">{{or .OSName "not scanned yet"}}</td>
+  {{end}}
+</tr>{{end}}
+</tbody>
+</table>{{end}}

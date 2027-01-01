@@ -1,11 +1,11 @@
 {{define "content"}}
-<p class="crumbs"><a href="/">Hosts</a> / Apply {{.P.Title}} patches</p>
+<h1>Apply {{.P.Title}} patches{{with .P.Node}} on {{.}}{{end}}</h1>
 <section class="card">{{template "patchbody" .}}</section>
 {{end}}
 
 {{define "patchmodal"}}
 <div class="modal-head">
-  <h2>Apply {{.P.Title}} patches</h2>
+  <h2>Apply {{.P.Title}} patches{{with .P.Node}} on {{.}}{{end}}</h2>
   <button type="button" class="link" data-close-dialog aria-label="Close">✕</button>
 </div>
 {{template "patchbody" .}}
@@ -17,7 +17,7 @@
 {{else if eq $p.Set "feature"}}<p class="muted small">Bug-fix and feature updates that fix no known CVE. Package removals need <b>All</b>.</p>
 {{else}}<p class="muted small">Every pending update, as a single-host apply does today.</p>{{end}}
 {{if $p.Count}}
-<form method="post" action="/patch/{{$p.Set}}" class="stack" data-patchform data-confirm="Queue {{$p.Count}} apply jobs?">
+<form method="post" action="/patch/{{$p.Set}}" class="stack" data-patchform hx-boost="true" hx-target="#workspace" hx-swap="outerHTML" hx-confirm="Queue {{$p.Count}} apply jobs?">
   {{range $p.Nodes}}
   <fieldset class="patchnode">
     <legend><b>{{.Node}}</b> <span class="muted">· {{$p.PerNode}} at a time, {{len .Hosts}} host{{if ne (len .Hosts) 1}}s{{end}}</span></legend>

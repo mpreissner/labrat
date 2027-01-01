@@ -1,0 +1,24 @@
+{{define "content"}}
+{{$h := .Host}}{{$c := .C}}
+<div class="titlebar">
+  <h1><svg class="ic"><use href="/static/icons.svg#container"/></svg> {{$c.Name}} <span class="muted small">on <a href="/hosts/{{$h.ID}}?tab=containers">{{$h.Name}}</a></span></h1>
+</div>
+{{template "tabs" .}}
+
+{{if eq .Tab "summary"}}
+<dl class="facts">
+  <div><dt>Image</dt><dd class="wrap">{{$c.ImageRef}}</dd></div>
+  <div><dt>Image OS</dt><dd>{{or $c.ImageOS "unknown"}}</dd></div>
+  <div><dt>State</dt><dd>{{if eq $c.State "running"}}<span class="badge st-ok">running</span>{{else}}<span class="badge">{{$c.State}}</span>{{end}}</dd></div>
+  {{if $c.Project}}<div><dt>Compose</dt><dd>{{$c.Project}}{{with $c.Service}} / {{.}}{{end}}</dd></div>{{end}}
+  <div><dt>Image update</dt><dd>{{if eq $c.UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq $c.UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{or $c.UpdateStatus "unknown"}}</span>{{end}}{{with $c.UpdateDetail}}<div class="muted small wrap">{{.}}</div>{{end}}</dd></div>
+  <div><dt>CVEs</dt><dd>{{if $c.Scanned}}{{if $c.VulnTotal}}{{with index $c.Counts "critical"}}<span class="badge sev-critical">{{.}} critical</span> {{end}}{{with index $c.Counts "high"}}<span class="badge sev-high">{{.}} high</span> {{end}}{{with index $c.Counts "medium"}}<span class="badge sev-medium">{{.}} medium</span> {{end}}{{with index $c.Counts "low"}}<span class="badge sev-low">{{.}} low</span> {{end}}{{if $c.KEV}}<span class="badge sev-critical">{{$c.KEV}} KEV</span>{{end}}<div class="muted small">{{$c.Fixable}} of {{$c.VulnTotal}} fixed upstream{{if $c.MaxCVSS}}; max CVSS {{f1 $c.MaxCVSS}}{{end}}</div>{{else}}<span class="badge st-ok">none known</span>{{end}}{{else if $c.ScanError}}<span class="badge st-failed">not scanned</span>{{else}}<span class="muted">pending</span>{{end}}</dd></div>
+  {{with $c.SBOMNote}}<div><dt>SBOM</dt><dd class="wrap">{{.}}</dd></div>{{end}}
+  {{with $c.ScanError}}<div><dt>Scan error</dt><dd class="wrap">{{.}}</dd></div>{{end}}
+  <div><dt>Image ID</dt><dd class="wrap small mono">{{$c.ImageID}}</dd></div>
+</dl>
+{{else if eq .Tab "vulns"}}
+{{template "imagevulnstable" .Vulns}}
+{{with .More}}<p class="muted small">and {{.}} more not shown.</p>{{end}}
+{{end}}
+{{end}}

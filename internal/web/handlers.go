@@ -42,6 +42,17 @@ var funcs = template.FuncMap{
 		}
 		return time.Unix(ts, 0).Format("2006-01-02 15:04:05")
 	},
+	// clock is a compact time for the task pane: today's times without the date.
+	"clock": func(ts int64) string {
+		if ts == 0 {
+			return ""
+		}
+		t := time.Unix(ts, 0)
+		if time.Since(t) < 20*time.Hour {
+			return t.Format("15:04:05")
+		}
+		return t.Format("Jan 2 15:04")
+	},
 	"dur": func(a, b int64) string {
 		if a == 0 || b == 0 {
 			return ""
@@ -149,10 +160,58 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 			t.Failed++
 		}
 	}
-	s.render(w, r, "dashboard.html", map[string]any{
-		"Title": "Dashboard", "Hosts": scoped, "Other": other, "T": t,
-		"Active": s.activeJobs(r.Context()), "Waiting": s.Runner.Waiting(), "PVE": s.PVE != nil,
-	})
+	s.datacenter(w, r, hosts, scoped, other, t)
+}
+
+var jobStatuses = []string{"running", "queued", "ok", "degraded", "failed", "rolled-back", "cancelled"}
+
+// datacenter renders the Datacenter workspace; /jobs and /jobs/{id} show it
+// on the Tasks tab.
+func (s *Server) datacenter(w http.ResponseWriter, r *http.Request, hosts, scoped, other []*store.Host, t totals) {
+	ctx := r.Context()
+	tabs := []tab{{"summary", "Summary", 0}, {"hosts", "Hosts", len(scoped)}, {"vulns", "Vulnerabilities", 0}, {"tasks", "Tasks", 0}}
+	sel := pickTab(r, tabs)
+	var openJob int64
+	if strings.HasPrefix(r.URL.Path, "/jobs") {
+		sel = "tasks"
+		openJob, _ = strconv.ParseInt(r.PathValue("id"), 10, 64)
+	}
+	data := map[string]any{
+		"Title": "Datacenter", "Tabs": tabs, "Tab": sel, "Hosts": scoped, "Other": other, "T": t,
+		"PVE": s.PVE != nil, "OpenJob": openJob,
+	}
+	switch sel {
+	case "summary":
+		data["Active"], data["Waiting"] = s.activeJobs(ctx), s.Runner.Waiting()
+	case "vulns":
+		roll, more, err := s.vulnRollup(ctx, hosts)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		data["Roll"], data["RollMore"] = roll, more
+	case "tasks":
+		data["Title"] = "Tasks"
+		jobs, err := s.Store.Jobs(ctx, "", 200)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		st, kind := r.URL.Query().Get("status"), r.URL.Query().Get("kind")
+		var kinds []string
+		var shown []*store.Job
+		for _, j := range jobs {
+			if !contains(kinds, j.Kind) {
+				kinds = append(kinds, j.Kind)
+			}
+			if (st == "" || j.Status == st) && (kind == "" || j.Kind == kind) {
+				shown = append(shown, j)
+			}
+		}
+		sort.Strings(kinds)
+		data["Jobs"], data["Kinds"], data["Statuses"], data["FStatus"], data["FKind"] = shown, kinds, jobStatuses, st, kind
+	}
+	s.render(w, r, "ws_datacenter.html", data)
 }
 
 func (s *Server) activeJobs(ctx context.Context) []*store.Job {
@@ -167,7 +226,7 @@ func (s *Server) activeJobs(ctx context.Context) []*store.Job {
 }
 
 func (s *Server) activeFragment(w http.ResponseWriter, r *http.Request) {
-	s.fragment(w, http.StatusOK, "dashboard.html", "active", map[string]any{"Active": s.activeJobs(r.Context()), "Waiting": s.Runner.Waiting()})
+	s.fragment(w, http.StatusOK, "ws_datacenter.html", "active", map[string]any{"Active": s.activeJobs(r.Context()), "Waiting": s.Runner.Waiting()})
 }
 
 func (s *Server) syncInventory(w http.ResponseWriter, r *http.Request) {
@@ -262,44 +321,187 @@ func (s *Server) loadHost(ctx context.Context, id string) (*hostDetail, error) {
 }
 
 func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	id, err := hostIDFromPath(r)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	d, err := s.loadHost(r.Context(), id)
+	d, err := s.loadHost(ctx, id)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	var snaps []pve.Snapshot
-	var snapErr string
-	if d.Host.Kind != "node" && s.PVE != nil && d.Host.Present {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		all, err := s.PVE.Snapshots(ctx, d.Host.Kind, d.Host.Node, d.Host.VMID)
-		cancel()
+	h := d.Host
+	isNode := h.Kind == "node"
+	var guests []*store.Host
+	var roll totals
+	if isNode {
+		all, err := s.Store.Hosts(ctx)
 		if err != nil {
-			snapErr = err.Error()
+			s.fail(w, r, err)
+			return
 		}
-		for _, sn := range all {
-			if strings.HasPrefix(sn.Name, patch.SnapshotPrefix) {
-				snaps = append(snaps, sn)
+		sortHosts(all)
+		for _, g := range all {
+			if g.Kind == "node" || g.Node != nodeName(h) {
+				continue
+			}
+			guests = append(guests, g)
+			if !g.InScope() {
+				continue
+			}
+			roll.InScope++
+			if g.Scan == nil {
+				roll.Unscanned++
+				continue
+			}
+			roll.Updates += g.Scan.UpdateCount
+			roll.KEV += g.Scan.VulnKEV
+			if g.Scan.RebootRequired {
+				roll.Reboot++
+			}
+			if len(g.Scan.FailedServices) > 0 {
+				roll.Failed++
 			}
 		}
-		sort.Slice(snaps, func(i, j int) bool { return snaps[i].Name > snaps[j].Name })
 	}
-	active, busy := s.Store.ActiveJob(r.Context(), id)
+	tabs := []tab{{"summary", "Summary", 0}}
+	if isNode {
+		tabs = append(tabs, tab{"guests", "Guests", len(guests)})
+	}
+	if h.Scan != nil {
+		tabs = append(tabs, tab{"updates", "Updates", len(d.Updates)})
+	}
+	if len(d.Vulns) > 0 {
+		tabs = append(tabs, tab{"vulns", "Vulnerabilities", len(d.Vulns)})
+	}
+	if len(d.Containers) > 0 {
+		tabs = append(tabs, tab{"containers", "Containers", len(d.Containers)})
+	}
+	if !isNode {
+		tabs = append(tabs, tab{"snapshots", "Snapshots", 0})
+	}
+	tabs = append(tabs, tab{"tasks", "Tasks", 0}, tab{"options", "Options", 0})
+	sel := pickTab(r, tabs)
+
+	active, busy := s.Store.ActiveJob(ctx, id)
 	// An LLM review does not block the other actions: starting one cancels
 	// the review after the user confirms.
 	reviewing := busy && active.Kind == patch.KindReview
-	sets := map[string]int{
-		store.SetAll:      len(d.Updates),
-		store.SetSecurity: len(store.FilterSet(d.Updates, store.SetSecurity)),
-		store.SetFeature:  len(store.FilterSet(d.Updates, store.SetFeature)),
+	data := map[string]any{
+		"Title": h.Name, "D": d, "Tabs": tabs, "Tab": sel, "Guests": guests, "Roll": roll,
+		"Busy": busy && !reviewing, "Reviewing": reviewing, "ActiveJob": active, "LLM": s.llmEnabled(ctx),
+		"Sets": map[string]int{
+			store.SetAll:      len(d.Updates),
+			store.SetSecurity: len(store.FilterSet(d.Updates, store.SetSecurity)),
+			store.SetFeature:  len(store.FilterSet(d.Updates, store.SetFeature)),
+		},
 	}
-	s.render(w, r, "host.html", map[string]any{
-		"Title": d.Host.Name, "D": d, "Snapshots": snaps, "SnapErr": snapErr, "Sets": sets,
-		"Busy": busy && !reviewing, "Reviewing": reviewing, "ActiveJob": active, "LLM": s.llmEnabled(r.Context()),
+	switch sel {
+	case "snapshots":
+		// Only this tab talks to Proxmox.
+		data["Snapshots"], data["SnapErr"] = s.labratSnapshots(ctx, h)
+	case "tasks":
+		jobs, err := s.hostJobs(ctx, h, guests)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		data["Jobs"] = jobs
+	}
+	s.render(w, r, "ws_host.html", data)
+}
+
+// labratSnapshots lists the guest's labrat snapshots, newest first.
+func (s *Server) labratSnapshots(ctx context.Context, h *store.Host) ([]pve.Snapshot, string) {
+	if s.PVE == nil || !h.Present {
+		return nil, ""
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	all, err := s.PVE.Snapshots(ctx, h.Kind, h.Node, h.VMID)
+	var snaps []pve.Snapshot
+	for _, sn := range all {
+		if strings.HasPrefix(sn.Name, patch.SnapshotPrefix) {
+			snaps = append(snaps, sn)
+		}
+	}
+	sort.Slice(snaps, func(i, j int) bool { return snaps[i].Name > snaps[j].Name })
+	if err != nil {
+		return snaps, err.Error()
+	}
+	return snaps, ""
+}
+
+// hostJobs returns a guest's jobs, or a node's and its guests'.
+func (s *Server) hostJobs(ctx context.Context, h *store.Host, guests []*store.Host) ([]*store.Job, error) {
+	if h.Kind != "node" {
+		return s.Store.Jobs(ctx, h.ID, 100)
+	}
+	ids := map[string]bool{h.ID: true}
+	for _, g := range guests {
+		ids[g.ID] = true
+	}
+	all, err := s.Store.Jobs(ctx, "", 200)
+	var out []*store.Job
+	for _, j := range all {
+		if ids[j.HostID] {
+			out = append(out, j)
+		}
+	}
+	return out, err
+}
+
+func (s *Server) containerPage(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id, err := hostIDFromPath(r)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	h, err := s.Store.Host(ctx, id)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	if h.Scan == nil {
+		s.fail(w, r, store.ErrNotFound)
+		return
+	}
+	cs, err := s.Store.Containers(ctx, h.Scan.ID)
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	var c *store.Container
+	for i := range cs {
+		if cs[i].ID == r.PathValue("cid") {
+			c = &cs[i]
+		}
+	}
+	if c == nil {
+		s.fail(w, r, store.ErrNotFound)
+		return
+	}
+	var vulns []store.ImageVuln
+	more := 0
+	if c.Scanned {
+		if vulns, err = s.Store.ImageVulns(ctx, c.ImageID); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		if len(vulns) > maxImageVulns {
+			more = len(vulns) - maxImageVulns
+			vulns = vulns[:maxImageVulns]
+		}
+	}
+	tabs := []tab{{"summary", "Summary", 0}}
+	if c.Scanned {
+		tabs = append(tabs, tab{"vulns", "Vulnerabilities", len(vulns) + more})
+	}
+	s.render(w, r, "ws_container.html", map[string]any{
+		"Title": c.Name, "Host": h, "C": c, "Vulns": vulns, "More": more, "Tabs": tabs, "Tab": pickTab(r, tabs),
 	})
 }
 
@@ -401,12 +603,7 @@ func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
 // ---- jobs ----
 
 func (s *Server) jobsPage(w http.ResponseWriter, r *http.Request) {
-	jobs, err := s.Store.Jobs(r.Context(), "", 200)
-	if err != nil {
-		s.fail(w, r, err)
-		return
-	}
-	s.render(w, r, "jobs.html", map[string]any{"Title": "Jobs", "Jobs": jobs})
+	s.dashboard(w, r)
 }
 
 func (s *Server) loadJob(r *http.Request) (*store.Job, []store.LogLine, error) {
@@ -423,12 +620,11 @@ func (s *Server) loadJob(r *http.Request) (*store.Job, []store.LogLine, error) {
 }
 
 func (s *Server) jobPage(w http.ResponseWriter, r *http.Request) {
-	j, logs, err := s.loadJob(r)
-	if err != nil {
+	if _, _, err := s.loadJob(r); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	s.render(w, r, "job.html", map[string]any{"Title": fmt.Sprintf("Job %d", j.ID), "Job": j, "Logs": logs})
+	s.dashboard(w, r)
 }
 
 func (s *Server) jobLogFragment(w http.ResponseWriter, r *http.Request) {
@@ -437,7 +633,7 @@ func (s *Server) jobLogFragment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	s.fragment(w, http.StatusOK, "job.html", "joblog", map[string]any{"Job": j, "Logs": logs})
+	s.fragment(w, http.StatusOK, "ws_datacenter.html", "joblog", map[string]any{"Job": j, "Logs": logs})
 }
 
 // ---- settings ----

@@ -1,0 +1,12 @@
+{{define "tree"}}<div id="tree" hx-get="/fragments/tree" hx-trigger="every 15s, refresh-tree from:body" hx-target="this" hx-swap="outerHTML">
+<div class="tree-body" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML" role="tree">
+{{with .Tree}}{{template "treenode" .}}{{end}}
+</div>
+</div>{{end}}
+
+{{define "treenode"}}{{if .Kids}}<details data-key="{{.Key}}" {{if .Open}}open{{end}}>
+<summary>{{template "treerow" .}}</summary>
+<div class="kids">{{range .Kids}}{{template "treenode" .}}{{end}}</div>
+</details>{{else}}<div class="leaf" data-key="{{.Key}}">{{template "treerow" .}}</div>{{end}}{{end}}
+
+{{define "treerow"}}{{if .Href}}<a class="row" href="{{.Href}}" {{with .Tip}}title="{{.}}"{{end}}>{{else}}<span class="row">{{end}}<svg class="ic"><use href="/static/icons.svg#{{.Icon}}"/></svg>{{with .State}}<i class="dot {{.}}"></i>{{end}}<span class="name">{{.Name}}</span>{{with .Sub}}<span class="muted sub">{{.}}</span>{{end}}{{if .Busy}}<i class="spin" aria-label="busy"></i>{{end}}{{with .Updates}}<span class="upd">{{.}}</span>{{end}}{{with .Flag}}<i class="flag {{.}}"></i>{{end}}{{if .Href}}</a>{{else}}</span>{{end}}{{end}}

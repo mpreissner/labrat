@@ -152,18 +152,20 @@ func TestAuthAndPages(t *testing.T) {
 	}
 
 	pages := map[string][]string{
-		"/": {"web01", "pve1", "appliance"},
-		"/hosts/qemu/101": {"openssl", "CVE-2026-0001", "openssl &lt;bug&gt;", "foo.service", "Debian 13",
-			"proxy", "edge / proxy", "newer image", "1 critical", "1 low", "1 of 2 fixed upstream", "ssl &lt;hole&gt;", "libssl3", "debian 12.8"},
-		"/hosts/node/pve1":    {"pve1"},
-		"/hosts/lxc/200":      {"appliance"},
-		"/jobs":               {"web01"},
-		"/jobs/1":             {"hello &lt;world&gt;", "degraded"},
-		"/jobs/1/log":         {"hello"},
-		"/settings":           {"ssh-ed25519", "Container scanning", "mirror.gcr.io/aquasec/trivy"},
-		"/fragments/active":   nil,
-		"/static/app.css":     nil,
-		"/static/htmx.min.js": nil,
+		"/":                              {"web01", "pve1", "appliance"},
+		"/hosts/qemu/101":                {"foo.service", "Debian 13"},
+		"/hosts/qemu/101?tab=updates":    {"openssl"},
+		"/hosts/qemu/101?tab=vulns":      {"CVE-2026-0001", "openssl &lt;bug&gt;"},
+		"/hosts/qemu/101?tab=containers": {"proxy", "edge / proxy", "newer image", "1 critical", "1 low", "1 of 2 fixed upstream"},
+		"/hosts/node/pve1":               {"pve1"},
+		"/hosts/lxc/200":                 {"appliance"},
+		"/jobs":                          {"web01"},
+		"/jobs/1":                        {`data-open-job="1"`, "degraded"},
+		"/jobs/1/log":                    {"hello &lt;world&gt;"},
+		"/settings":                      {"ssh-ed25519", "Container scanning", "mirror.gcr.io/aquasec/trivy"},
+		"/fragments/active":              nil,
+		"/static/app.css":                nil,
+		"/static/htmx.min.js":            nil,
 	}
 	for p, want := range pages {
 		code, body := get(t, c, ts.URL+p)
@@ -263,6 +265,8 @@ func TestHybridLLMUI(t *testing.T) {
 	b, _ := json.Marshal(llm.Review{Risk: "low", Summary: "fine", Mode: "hybrid", InheritedFrom: &llm.Ref{HostID: "lxc/300", Host: "twin", Scan: 7}})
 	_ = st.SetLLMReview(ctx, h.Scan.ID, string(b))
 	_, body = get(t, c, ts.URL+"/hosts/qemu/101")
+	_, upd := get(t, c, ts.URL+"/hosts/qemu/101?tab=updates")
+	body += upd
 	for _, w := range []string{"<th>LLM</th>", "TLS &lt;library&gt;", "watch: restart nginx", `Copied from <a href="/hosts/lxc/300">twin</a> (scan 7)`} {
 		if !strings.Contains(body, w) {
 			t.Errorf("host page missing %q", w)
@@ -316,10 +320,10 @@ func TestRunningReviewDoesNotGate(t *testing.T) {
 	rid, _ := st.CreateJob(ctx, "qemu/101", patch.KindReview, patch.Options{})
 	_ = st.StartJob(ctx, rid)
 
-	_, body := get(t, c, ts.URL+"/hosts/qemu/101")
+	_, body := get(t, c, ts.URL+"/hosts/qemu/101?tab=updates")
 	for _, want := range []string{
-		`data-confirm="The LLM review of web01 is running and will be cancelled. Apply the selected updates to web01?"`,
-		`data-confirm="The LLM review of web01 is running and will be cancelled. Scan web01 anyway?"`,
+		`hx-confirm="The LLM review of web01 is running and will be cancelled. Apply the selected updates to web01?"`,
+		`hx-confirm="The LLM review of web01 is running and will be cancelled. Scan web01 anyway?"`,
 		`<input type="hidden" name="cancel_review" value="1">`,
 		`<button class="danger" >Apply updates</button>`,
 		`<option value="security" >Security (1)</option>`,
@@ -365,7 +369,7 @@ func TestPatchSets(t *testing.T) {
 			t.Errorf("security plan lacks %q", want)
 		}
 	}
-	if strings.Contains(body, "appliance") {
+	if strings.Contains(body, `value="lxc/200"`) {
 		t.Error("ignored host in the plan")
 	}
 	if _, body = get(t, c, ts.URL+"/patch/feature"); !strings.Contains(body, "No host has pending feature updates (1 up to date)") {
@@ -462,5 +466,81 @@ func TestPatchSets(t *testing.T) {
 	}
 	if sk, _ := res["skipped"].([]any); len(sk) != 1 || !strings.Contains(fmt.Sprint(sk[0]), "busy") {
 		t.Fatalf("api skipped %v", res["skipped"])
+	}
+}
+
+// The console shell: full pages carry the tree and task pane, boosted
+// navigation gets only the workspace, and the panes refresh as fragments.
+func TestConsole(t *testing.T) {
+	ts, _, c := newTestServer(t)
+	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
+
+	hx := func(path string, hdr map[string]string) (int, string, http.Header) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b), resp.Header
+	}
+
+	_, full, hdr := hx("/hosts/qemu/101", nil)
+	for _, w := range []string{`id="tree"`, `id="tasks"`, `id="workspace"`, `href="/hosts/node/pve1"`, `href="/hosts/qemu/101/containers/c1"`, `<dialog id="jobdialog"`} {
+		if !strings.Contains(full, w) {
+			t.Errorf("full page lacks %q", w)
+		}
+	}
+	if !strings.Contains(hdr.Get("Vary"), "HX-Target") {
+		t.Errorf("Vary = %q", hdr.Get("Vary"))
+	}
+	_, boosted, _ := hx("/hosts/qemu/101?tab=updates", map[string]string{"HX-Request": "true", "HX-Target": "workspace", "HX-Boosted": "true"})
+	if !strings.Contains(boosted, `<main id="workspace"`) || strings.Contains(boosted, `id="tree"`) || strings.Contains(boosted, "<html") {
+		t.Errorf("boosted render is not workspace-only: %.300s", boosted)
+	}
+	if !strings.Contains(boosted, `class="on" aria-selected="true">Updates`) {
+		t.Error("updates tab not selected")
+	}
+
+	if _, tree, _ := hx("/fragments/tree", nil); !strings.Contains(tree, `id="tree"`) || !strings.Contains(tree, "web01") || strings.Contains(tree, "<html") {
+		t.Errorf("tree fragment: %.300s", tree)
+	}
+	if _, tasks, _ := hx("/fragments/tasks", nil); !strings.Contains(tasks, `id="tasks"`) || !strings.Contains(tasks, `data-job="1"`) {
+		t.Errorf("tasks fragment: %.300s", tasks)
+	}
+
+	if code, body, _ := hx("/hosts/qemu/101/containers/c1?tab=vulns", nil); code != http.StatusOK ||
+		!strings.Contains(body, "ssl &lt;hole&gt;") || !strings.Contains(body, "libssl3") {
+		t.Errorf("container vulns = %d: %.300s", code, body)
+	}
+	if _, body, _ := hx("/hosts/qemu/101/containers/c1", nil); !strings.Contains(body, "debian 12.8") || !strings.Contains(body, "registry has a newer nginx:1.27") {
+		t.Error("container summary lacks image facts")
+	}
+	if code, _, _ := hx("/hosts/qemu/101/containers/nope", nil); code != http.StatusNotFound {
+		t.Errorf("unknown container = %d, want 404", code)
+	}
+
+	for _, p := range []string{"/?tab=hosts", "/?tab=vulns", "/hosts/node/pve1?tab=guests", "/hosts/node/pve1?tab=tasks",
+		"/hosts/qemu/101?tab=snapshots", "/hosts/qemu/101?tab=tasks", "/hosts/qemu/101?tab=options"} {
+		if code, body, _ := hx(p, nil); code != http.StatusOK {
+			t.Errorf("GET %s = %d: %.200s", p, code, body)
+		}
+	}
+	if _, body, _ := hx("/hosts/node/pve1?tab=guests", nil); !strings.Contains(body, "web01") {
+		t.Error("node guests tab lacks web01")
+	}
+	if _, body, _ := hx("/?tab=tasks", nil); !strings.Contains(body, `data-job="1"`) {
+		t.Error("datacenter tasks tab lacks job 1")
+	}
+	if _, body, _ := hx("/patch/security?node=pve1", nil); !strings.Contains(body, "on pve1") || !strings.Contains(body, `value="qemu/101"`) {
+		t.Error("node patch plan lacks pve1's guest")
+	}
+	if _, body, _ := hx("/patch/security?node=pve2", nil); strings.Contains(body, `value="qemu/101"`) {
+		t.Error("node patch plan includes another node's guest")
 	}
 }

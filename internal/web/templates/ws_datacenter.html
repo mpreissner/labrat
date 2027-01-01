@@ -22,22 +22,22 @@
 </section>
 {{with .X}}{{if .Scanned}}
 <section class="card exposure">
-  <h2>Security exposure {{template "band" .Band}} <span class="muted small">{{.Score}}/100 · rolled up from every host, container and package</span></h2>
+  <h2>Security exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable · rolled up from every host, container and package</span></h2>
   <div class="cols">
   <table class="grid compact">
-    <thead><tr><th>Source</th><th>Findings</th><th>Fixable</th><th>Unfixed</th><th>KEV</th><th>Worst</th></tr></thead>
+    <thead><tr><th>Source</th><th>Findings</th><th>Fixable</th><th>Unfixed</th><th>KEV</th><th>Likely exploitable</th></tr></thead>
     <tbody>{{range .Sources}}<tr>
       <td data-l="Source">{{.Name}}</td>
       <td data-l="Findings">{{.Total}}</td>
       <td data-l="Fixable">{{.Fixable}}</td>
       <td data-l="Unfixed">{{.Unfixed}}</td>
       <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">{{.KEV}}</span>{{else}}0{{end}}</td>
-      <td data-l="Worst">{{if .Score}}{{.Score}}{{else}}—{{end}}</td>
+      <td data-l="Likely exploitable">{{if .Expected}}≈{{xp .Expected}}{{else}}—{{end}}</td>
     </tr>{{end}}</tbody>
   </table>
   {{if .Top}}<div>
     <h3>Most exposed</h3>
-    <ol class="plain top">{{range .Top}}<li><a href="{{hostURL .ID}}">{{.Name}}</a> {{template "band" .Band}} {{.Score}}{{if .Privileged}} <span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}{{with .Reasons}}<div class="muted small">{{index . 0}}</div>{{end}}</li>{{end}}</ol>
+    <ol class="plain top">{{range .Top}}<li><a href="{{hostURL .ID}}">{{.Name}}</a> {{template "band" .Band}} ≈{{.Value}}{{if .Privileged}} <span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}{{with .Reasons}}<div class="muted small">{{index . 0}}</div>{{end}}</li>{{end}}</ol>
   </div>{{end}}
   </div>
 </section>

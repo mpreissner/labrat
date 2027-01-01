@@ -12,23 +12,23 @@ import (
 
 type hostExposure struct {
 	ID, Name   string
-	Score      int
+	Value      risk.Value // expected exploitable vulnerabilities
 	Band       string
-	Privileged bool     // a privileged LXC
-	Bonus      int      // what it adds to its node beyond its score
-	Reasons    []string // the host's own reasons, worst first
+	Privileged bool       // a privileged LXC
+	Adds       risk.Value // what it adds to its node: more than Value for a privileged LXC
+	Reasons    []string   // the host's own reasons, worst first
 }
 
 type nodeExposure struct {
 	Name   string
-	Score  int
+	Value  risk.Value
 	Band   string
 	Own    *hostExposure // the node itself, when scanned
 	Guests []hostExposure
 }
 
 type dcExposure struct {
-	Score                    int
+	Value                    risk.Value
 	Band                     string
 	OS, Containers, Software risk.Counts
 	Scanned                  int // hosts with a scan
@@ -52,18 +52,14 @@ type exposureSource struct {
 
 func scanExposureOf(h *store.Host) hostExposure {
 	sc := h.Scan
-	x := hostExposure{ID: h.ID, Name: h.Name, Score: sc.ExposureScore, Band: sc.ExposureBand, Privileged: sc.Privileged}
-	if x.Band == "" {
-		x.Band = risk.ExposureBand(x.Score)
-	}
-	if x.Privileged && x.Score >= risk.RollupThreshold {
-		x.Bonus = risk.PrivLXCBonus
-	}
-	x.Reasons = risk.ParseExposure(sc.Exposure).Reasons
+	e := risk.ParseExposure(sc.Exposure)
+	x := hostExposure{ID: h.ID, Name: h.Name, Value: risk.Value{Expected: sc.ExposureValue, KEV: e.KEV()}, Privileged: sc.Privileged, Reasons: e.Reasons}
+	x.Band = x.Value.Band()
+	x.Adds = risk.GuestValue(risk.GuestInput{Value: x.Value, PrivilegedLXC: x.Privileged})
 	return x
 }
 
-// exposureRollup rolls exposure up from hosts to their nodes and the
+// exposureRollup sums exposure up from hosts to their nodes and the
 // datacenter. Out-of-scope and unscanned hosts carry none.
 func exposureRollup(hosts []*store.Host) *dcExposure {
 	d := &dcExposure{Nodes: map[string]*nodeExposure{}}
@@ -84,9 +80,9 @@ func exposureRollup(hosts []*store.Host) *dcExposure {
 		x := scanExposureOf(h)
 		all = append(all, x)
 		e := risk.ParseExposure(h.Scan.Exposure)
-		d.OS = addCounts(d.OS, e.OS)
-		d.Containers = addCounts(d.Containers, e.Containers)
-		d.Software = addCounts(d.Software, e.Software)
+		d.OS = d.OS.Plus(e.OS)
+		d.Containers = d.Containers.Plus(e.Containers)
+		d.Software = d.Software.Plus(e.Software)
 		if h.Kind == "node" {
 			n := node(nodeName(h))
 			n.Own = &x
@@ -95,38 +91,37 @@ func exposureRollup(hosts []*store.Host) *dcExposure {
 		n := node(h.Node)
 		n.Guests = append(n.Guests, x)
 	}
-	var nodeScores []int
+	var nodeValues []risk.Value
 	for _, n := range d.Nodes {
-		own := 0
+		var own risk.Value
 		if n.Own != nil {
-			own = n.Own.Score
+			own = n.Own.Value
 		}
 		gs := make([]risk.GuestInput, len(n.Guests))
 		for i, g := range n.Guests {
-			gs[i] = risk.GuestInput{Score: g.Score, PrivilegedLXC: g.Privileged}
+			gs[i] = risk.GuestInput{Value: g.Value, PrivilegedLXC: g.Privileged}
 		}
-		n.Score = risk.NodeScore(own, gs)
-		n.Band = risk.ExposureBand(n.Score)
-		sort.SliceStable(n.Guests, func(i, j int) bool { return n.Guests[i].Score > n.Guests[j].Score })
-		nodeScores = append(nodeScores, n.Score)
+		n.Value = risk.NodeValue(own, gs)
+		n.Band = n.Value.Band()
+		sort.SliceStable(n.Guests, func(i, j int) bool { return n.Guests[i].Adds.Expected > n.Guests[j].Adds.Expected })
+		nodeValues = append(nodeValues, n.Value)
 	}
-	d.Score = risk.DatacenterScore(nodeScores)
-	d.Band = risk.ExposureBand(d.Score)
+	d.Value = risk.DatacenterValue(nodeValues)
+	d.Band = d.Value.Band()
 	sort.SliceStable(all, func(i, j int) bool {
-		if all[i].Score != all[j].Score {
-			return all[i].Score > all[j].Score
+		if all[i].Value.KEV > 0 != (all[j].Value.KEV > 0) {
+			return all[i].Value.KEV > 0
+		}
+		if all[i].Value.Expected != all[j].Value.Expected {
+			return all[i].Value.Expected > all[j].Value.Expected
 		}
 		return all[i].Name < all[j].Name
 	})
 	for _, x := range all {
-		if len(d.Top) == 5 || x.Score == 0 {
+		if len(d.Top) == 5 || x.Value.IsZero() {
 			break
 		}
 		d.Top = append(d.Top, x)
 	}
 	return d
-}
-
-func addCounts(a, b risk.Counts) risk.Counts {
-	return risk.Counts{Fixable: a.Fixable + b.Fixable, Unfixed: a.Unfixed + b.Unfixed, KEV: a.KEV + b.KEV, Score: max(a.Score, b.Score)}
 }

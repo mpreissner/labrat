@@ -12,47 +12,46 @@ import (
 // or environment it sits in. Update risk (Assess, HostScore) is the other
 // measure: how likely applying the pending updates is to break something.
 
-// Leaf scores: one vulnerability finding.
-const (
-	LeafKEV      = 95 // listed in CISA KEV
-	LeafCritical = 80 // CVSS >= 9
-	LeafHigh     = 60 // CVSS >= 7, or EPSS >= 0.5
-	LeafMedium   = 35 // CVSS >= 4
-	LeafLow      = 10 // anything else
-)
+// Exposure is measured in expected exploitable vulnerabilities: the sum,
+// over every finding, of the chance it is exploited. It is absolute and
+// uncapped, so it adds up from findings to the datacenter and always ranks:
+// twice the exploitable surface reads twice as high.
 
-// EPSS thresholds (FIRST's probability of exploitation in the next 30 days).
-// FIRST never publishes a score of exactly 0, so 0 means "not known" and
-// never lowers a score.
+// EPSS is FIRST's probability of exploitation in the next 30 days. FIRST
+// never publishes a score of exactly 0, so 0 means "not known" and adds
+// nothing.
 const (
-	// EPSSUnlikely: a CVSS >= 9 finding below this is scored high, not
-	// critical: severe on paper, but nobody is expected to exploit it.
-	EPSSUnlikely = 0.01
-	// EPSSActionable: a finding at or above this counts toward the breadth
-	// bonus whatever its CVSS.
+	// KEVValue is the value of a finding listed in CISA KEV: it is being
+	// exploited.
+	KEVValue = 1.0
+	// EPSSActionable: a finding at or above this is counted as actionable.
 	EPSSActionable = 0.1
 )
 
-// Roll-up weights.
+// Context multipliers and fixed points.
 const (
-	// RollupThreshold is the child score that counts toward the breadth bonus.
-	RollupThreshold = 60
-	// RollupStep is added per additional child at or above the threshold.
-	RollupStep = 3
-	// RollupStepMax caps the breadth bonus.
-	RollupStepMax = 15
-	// EscapeBonus is added to a container whose image has findings and whose
-	// runtime settings make a breakout reach the host.
-	EscapeBonus = 10
-	// PrivLXCBonus is added to a node per privileged LXC guest that scores
-	// at or above RollupThreshold: root in that guest is root on the node.
-	PrivLXCBonus = 10
-	// UnownedBonus is added to a host per running unowned executable.
-	UnownedBonus = 15
-	// UnownedMax caps the unowned-executable bonus.
-	UnownedMax = 30
-	// UnownedFloor is the least exposure of a host with unowned executables.
-	UnownedFloor = 25
+	// EscapeFactor multiplies a container whose runtime settings make a
+	// breakout reach the host.
+	EscapeFactor = 1.5
+	// StoppedFactor multiplies a stopped container.
+	StoppedFactor = 0.5
+	// PrivLXCFactor multiplies a privileged LXC toward its node: root in
+	// that guest is root on the node.
+	PrivLXCFactor = 1.5
+	// RunningUnownedPoints is added per running executable no package owns.
+	RunningUnownedPoints = 1.0
+	// UnownedPoints is added per other executable no package owns.
+	UnownedPoints = 0.25
+	// UnownedMax caps what unowned executables add to a host.
+	UnownedMax = 5.0
+)
+
+// Band thresholds: low below BandLow, medium below BandMedium, high below
+// BandHigh, critical at or above it, or with any KEV finding.
+const (
+	BandLow    = 0.5
+	BandMedium = 2.0
+	BandHigh   = 5.0
 )
 
 // Finding is one vulnerability, wherever it was found.
@@ -63,83 +62,95 @@ type Finding struct {
 	Fixable bool // a fix is available (a pending update, a newer package)
 }
 
-// LeafScore scores one finding. Unfixed findings keep their score: there
-// being no fix does not make a vulnerability less exploitable. A CVSS >= 9
-// finding with a known EPSS below EPSSUnlikely is scored high.
-func LeafScore(f Finding) int {
+// Value is an amount of exposure: expected exploitable vulnerabilities,
+// with the count of known-exploited findings behind it, which makes any
+// amount critical.
+type Value struct {
+	Expected float64 `json:"expected"`
+	KEV      int     `json:"kev"`
+}
+
+// Add returns v plus o.
+func (v Value) Add(o Value) Value { return Value{v.Expected + o.Expected, v.KEV + o.KEV} }
+
+// Scale multiplies the expected count by f; the KEV count is a count of
+// findings and is not scaled.
+func (v Value) Scale(f float64) Value { return Value{v.Expected * f, v.KEV} }
+
+// Band is the exposure band of v.
+func (v Value) Band() string { return ExposureBand(v.Expected, v.KEV) }
+
+// IsZero reports whether v carries no exposure at all.
+func (v Value) IsZero() bool { return v.Expected == 0 && v.KEV == 0 }
+
+// String formats the expected count for display.
+func (v Value) String() string { return FormatExpected(v.Expected) }
+
+// FormatExpected formats an expected count: one decimal below 10, none
+// above, and "<0.1" for a small non-zero amount.
+func FormatExpected(x float64) string {
 	switch {
-	case f.KEV:
-		return LeafKEV
-	case f.CVSS >= 9 && (f.EPSS == 0 || f.EPSS >= EPSSUnlikely):
-		return LeafCritical
-	case f.CVSS >= 7 || f.EPSS >= 0.5:
-		return LeafHigh
-	case f.CVSS >= 4:
-		return LeafMedium
+	case x <= 0:
+		return "0"
+	case x < 0.05:
+		return "<0.1"
+	case x < 9.95:
+		return fmt.Sprintf("%.1f", x)
 	}
-	return LeafLow
+	return fmt.Sprintf("%.0f", x)
 }
 
-// Actionable reports whether a finding counts toward the breadth bonus: it
-// is known to be exploited, likely to be exploited, or critical and fixable.
-// Hundreds of low-probability findings are normal on any distro and must not
-// push every host to critical.
+// LeafValue is one finding's chance of being exploited: 1 when it is in
+// KEV, otherwise its EPSS. An unfixed finding keeps its value: there being no
+// fix does not make a vulnerability less exploitable.
+func LeafValue(f Finding) float64 {
+	if f.KEV {
+		return KEVValue
+	}
+	return max(f.EPSS, 0)
+}
+
+// Actionable reports whether a finding is known or likely to be exploited.
+// It is a count for display; every finding adds its value.
 func Actionable(f Finding) bool {
-	return f.KEV || f.EPSS >= EPSSActionable || (f.Fixable && f.CVSS >= 9)
+	return f.KEV || f.EPSS >= EPSSActionable
 }
 
-// FindingsScore rolls up one source's findings: the worst leaf, plus
-// RollupStep for every actionable finding beyond the first (at most
-// RollupStepMax), capped at 100.
-func FindingsScore(fs []Finding) int {
-	best, act := 0, 0
+// FindingsValue sums one source's findings.
+func FindingsValue(fs []Finding) Value {
+	var v Value
 	for _, f := range fs {
-		best = max(best, LeafScore(f))
-		if Actionable(f) {
-			act++
+		v.Expected += LeafValue(f)
+		if f.KEV {
+			v.KEV++
 		}
 	}
-	if act > 1 {
-		best += min(RollupStep*(act-1), RollupStepMax)
-	}
-	return min(best, 100)
+	return v
 }
 
-// Rollup combines child scores: the worst child, plus RollupStep for every
-// additional child at or above RollupThreshold (at most RollupStepMax), plus
-// modifiers, capped at 100.
-func Rollup(children []int, modifiers int) int {
-	best, highs := 0, 0
-	for _, s := range children {
-		best = max(best, s)
-		if s >= RollupThreshold {
-			highs++
-		}
+// ExposureBand bands an expected count: any KEV finding is critical, and
+// nothing at all is "none".
+func ExposureBand(expected float64, kev int) string {
+	switch {
+	case kev > 0 || expected >= BandHigh:
+		return "critical"
+	case expected >= BandMedium:
+		return "high"
+	case expected >= BandLow:
+		return "medium"
+	case expected > 0:
+		return "low"
 	}
-	if highs > 1 {
-		best += min(RollupStep*(highs-1), RollupStepMax)
-	}
-	if best == 0 && modifiers <= 0 {
-		return 0
-	}
-	return max(0, min(best+modifiers, 100))
-}
-
-// ExposureBand is Band, or "none" for a host with no exposure at all.
-func ExposureBand(score int) string {
-	if score <= 0 {
-		return "none"
-	}
-	return Band(score)
+	return "none"
 }
 
 // Counts tallies the findings of one source.
 type Counts struct {
-	Fixable    int `json:"fixable"`
-	Unfixed    int `json:"unfixed"`
-	KEV        int `json:"kev"`
-	Actionable int `json:"actionable"`
-	Score      int `json:"score"`
+	Fixable    int     `json:"fixable"`
+	Unfixed    int     `json:"unfixed"`
+	KEV        int     `json:"kev"`
+	Actionable int     `json:"actionable"`
+	Expected   float64 `json:"expected"`
 }
 
 func (c Counts) Total() int { return c.Fixable + c.Unfixed }
@@ -158,10 +169,19 @@ func (c *Counts) add(f Finding) {
 	}
 }
 
+// Value is the source's exposure.
+func (c Counts) Value() Value { return Value{c.Expected, c.KEV} }
+
+// Plus sums two tallies.
+func (c Counts) Plus(o Counts) Counts {
+	return Counts{Fixable: c.Fixable + o.Fixable, Unfixed: c.Unfixed + o.Unfixed, KEV: c.KEV + o.KEV,
+		Actionable: c.Actionable + o.Actionable, Expected: c.Expected + o.Expected}
+}
+
 // Exposure is a host's exposure with the facts behind it, as stored on the
 // scan (JSON) and shown in the UI and reviews.
 type Exposure struct {
-	Score          int      `json:"score"`
+	Expected       float64  `json:"expected"` // expected exploitable vulnerabilities
 	Band           string   `json:"band"`
 	OS             Counts   `json:"os"`
 	Containers     Counts   `json:"containers"`
@@ -175,6 +195,9 @@ type Exposure struct {
 
 // KEV is the number of known-exploited findings from every source.
 func (e Exposure) KEV() int { return e.OS.KEV + e.Containers.KEV + e.Software.KEV }
+
+// Value is the host's exposure.
+func (e Exposure) Value() Value { return Value{e.Expected, e.KEV()} }
 
 // Total is the number of findings from every source.
 func (e Exposure) Total() int { return e.OS.Total() + e.Containers.Total() + e.Software.Total() }
@@ -200,17 +223,17 @@ type ContainerInput struct {
 	Findings []Finding
 }
 
-// ContainerScore scores a container: its image's findings, plus EscapeBonus
-// when it is escape-prone; a stopped container counts half.
-func ContainerScore(c ContainerInput) int {
-	s := FindingsScore(c.Findings)
-	if s > 0 && len(c.Escape) > 0 {
-		s = min(s+EscapeBonus, 100)
+// ContainerValue is a container's exposure: its image's findings, ×
+// EscapeFactor when it is escape-prone and × StoppedFactor when stopped.
+func ContainerValue(c ContainerInput) Value {
+	v := FindingsValue(c.Findings)
+	if len(c.Escape) > 0 {
+		v = v.Scale(EscapeFactor)
 	}
 	if !c.Running {
-		s /= 2
+		v = v.Scale(StoppedFactor)
 	}
-	return s
+	return v
 }
 
 // HostInput is everything a host's exposure is computed from.
@@ -223,7 +246,7 @@ type HostInput struct {
 	PrivilegedLXC  bool
 }
 
-// HostExposure rolls a host's findings up into its exposure.
+// HostExposure sums a host's findings into its exposure.
 func HostExposure(in HostInput) Exposure {
 	var e Exposure
 	e.PrivilegedLXC = in.PrivilegedLXC
@@ -232,40 +255,36 @@ func HostExposure(in HostInput) Exposure {
 	for _, f := range in.OS {
 		e.OS.add(f)
 	}
-	e.OS.Score = FindingsScore(in.OS)
+	e.OS.Expected = FindingsValue(in.OS).Expected
 
 	for _, f := range in.Software {
 		e.Software.add(f)
 	}
-	e.Software.Score = FindingsScore(in.Software)
+	e.Software.Expected = FindingsValue(in.Software).Expected
 
-	children := []int{e.OS.Score, e.Software.Score}
 	type scored struct {
-		name  string
-		score int
+		name string
+		v    float64
 	}
 	var worst []scored
 	for _, c := range in.Containers {
 		for _, f := range c.Findings {
 			e.Containers.add(f)
 		}
-		s := ContainerScore(c)
-		children = append(children, s)
-		e.Containers.Score = max(e.Containers.Score, s)
-		if s > 0 && len(c.Escape) > 0 {
+		v := ContainerValue(c)
+		e.Containers.Expected += v.Expected
+		if len(c.Escape) > 0 && len(c.Findings) > 0 {
 			e.EscapeProne = append(e.EscapeProne, c.Name)
 		}
-		if s > 0 {
-			worst = append(worst, scored{c.Name, s})
+		if v.Expected > 0 {
+			worst = append(worst, scored{c.Name, v.Expected})
 		}
 	}
 
-	mods := min(UnownedBonus*in.RunningUnowned, UnownedMax)
-	e.Score = Rollup(children, mods)
-	if in.Unowned > 0 {
-		e.Score = max(e.Score, UnownedFloor)
-	}
-	e.Band = ExposureBand(e.Score)
+	unowned := min(RunningUnownedPoints*float64(in.RunningUnowned)+
+		UnownedPoints*float64(max(in.Unowned-in.RunningUnowned, 0)), UnownedMax)
+	e.Expected = e.OS.Expected + e.Containers.Expected + e.Software.Expected + unowned
+	e.Band = e.Value().Band()
 
 	// reasons, worst first
 	if n := e.OS.KEV; n > 0 {
@@ -285,20 +304,21 @@ func HostExposure(in HostInput) Exposure {
 	} else if in.Unowned > 0 {
 		e.Reasons = append(e.Reasons, fmt.Sprintf("%s that no package owns", plural(in.Unowned, "executable", "executables")))
 	}
-	if e.OS.Score >= RollupThreshold {
-		e.Reasons = append(e.Reasons, fmt.Sprintf("OS packages score %d (%d actionable of %d: %d fixable, %d unfixed)", e.OS.Score, e.OS.Actionable, e.OS.Total(), e.OS.Fixable, e.OS.Unfixed))
+	if e.OS.Expected >= BandLow {
+		e.Reasons = append(e.Reasons, fmt.Sprintf("OS packages: ≈%s likely exploitable (%d of %d findings actionable: %d fixable, %d unfixed)",
+			FormatExpected(e.OS.Expected), e.OS.Actionable, e.OS.Total(), e.OS.Fixable, e.OS.Unfixed))
 	}
-	sort.SliceStable(worst, func(a, b int) bool { return worst[a].score > worst[b].score })
+	sort.SliceStable(worst, func(a, b int) bool { return worst[a].v > worst[b].v })
 	for i, w := range worst {
-		if i == 3 || w.score < RollupThreshold {
+		if i == 3 || w.v < BandLow {
 			break
 		}
-		e.Reasons = append(e.Reasons, fmt.Sprintf("container %s scores %d", w.name, w.score))
+		e.Reasons = append(e.Reasons, fmt.Sprintf("container %s: ≈%s likely exploitable", w.name, FormatExpected(w.v)))
 	}
-	if e.Software.Score >= RollupThreshold {
-		e.Reasons = append(e.Reasons, fmt.Sprintf("software outside the package manager scores %d", e.Software.Score))
+	if e.Software.Expected >= BandLow {
+		e.Reasons = append(e.Reasons, fmt.Sprintf("software outside the package manager: ≈%s likely exploitable", FormatExpected(e.Software.Expected)))
 	}
-	if in.PrivilegedLXC && e.Score >= RollupThreshold {
+	if in.PrivilegedLXC && e.Expected >= BandLow {
 		e.Reasons = append(e.Reasons, "privileged container: a compromise here is root on its Proxmox node")
 	}
 	return e
@@ -306,26 +326,36 @@ func HostExposure(in HostInput) Exposure {
 
 // GuestInput is one guest on a Proxmox node.
 type GuestInput struct {
-	Score         int
+	Value         Value
 	PrivilegedLXC bool
 }
 
-// NodeScore rolls up a node: its own host's exposure and its guests', plus
-// PrivLXCBonus per privileged LXC at or above RollupThreshold.
-func NodeScore(own int, guests []GuestInput) int {
-	children := []int{own}
-	mods := 0
-	for _, g := range guests {
-		children = append(children, g.Score)
-		if g.PrivilegedLXC && g.Score >= RollupThreshold {
-			mods += PrivLXCBonus
-		}
+// GuestValue is what a guest adds to its node: a privileged LXC counts
+// PrivLXCFactor times.
+func GuestValue(g GuestInput) Value {
+	if g.PrivilegedLXC {
+		return g.Value.Scale(PrivLXCFactor)
 	}
-	return Rollup(children, mods)
+	return g.Value
 }
 
-// DatacenterScore rolls up the nodes.
-func DatacenterScore(nodes []int) int { return Rollup(nodes, 0) }
+// NodeValue sums a node: its own host's exposure and what each guest adds.
+func NodeValue(own Value, guests []GuestInput) Value {
+	v := own
+	for _, g := range guests {
+		v = v.Add(GuestValue(g))
+	}
+	return v
+}
+
+// DatacenterValue sums the nodes.
+func DatacenterValue(nodes []Value) Value {
+	var v Value
+	for _, n := range nodes {
+		v = v.Add(n)
+	}
+	return v
+}
 
 func plural(n int, one, many string) string {
 	if n == 1 {

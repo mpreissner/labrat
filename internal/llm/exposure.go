@@ -11,7 +11,7 @@ import (
 // summary prompt changes, so reviews written from the old prompt are not
 // copied. (PromptVersion keys the per-unit evaluation cache, which a summary
 // prompt change leaves valid.)
-const SynthVersion = 2
+const SynthVersion = 3
 
 // maxContainerFacts caps the containers described to the model.
 const maxContainerFacts = 10
@@ -22,7 +22,7 @@ type ContainerFact struct {
 	Image   string
 	Running bool
 	Escape  []string
-	Score   int
+	Value   risk.Value // expected exploitable vulnerabilities
 	KEV     int
 	Fixable int // fixed in a newer package of the image
 	Unfixed int
@@ -44,7 +44,7 @@ func writeExposure(b *strings.Builder, hc *HostContext) {
 		return
 	}
 	e := hc.Exposure
-	fmt.Fprintf(b, "\nSecurity exposure (rule-based, every source, for context): %d/100 (%s)\n", e.Score, e.Band)
+	fmt.Fprintf(b, "\nSecurity exposure (rule-based, every source, for context): about %s likely exploitable vulnerabilities, the sum of each finding's EPSS with KEV findings counted as 1 (%s)\n", risk.FormatExpected(e.Expected), e.Band)
 	fmt.Fprintf(b, "OS package findings: %d fixed by pending updates, %d with no fix yet (KEV: %d)\n", e.OS.Fixable, e.OS.Unfixed, e.OS.KEV)
 	if e.Containers.Total() > 0 {
 		fmt.Fprintf(b, "Container image findings (not fixed by these updates): %d (KEV: %d)\n", e.Containers.Total(), e.Containers.KEV)
@@ -69,8 +69,8 @@ func writeExposure(b *strings.Builder, hc *HostContext) {
 			if !c.Running {
 				state = "stopped"
 			}
-			line := fmt.Sprintf("- %s (%s, %s): score %d; %d findings, %d KEV, %d fixed in newer packages",
-				c.Name, c.Image, state, c.Score, c.Fixable+c.Unfixed, c.KEV, c.Fixable)
+			line := fmt.Sprintf("- %s (%s, %s): ≈%s likely exploitable; %d findings, %d KEV, %d fixed in newer packages",
+				c.Name, c.Image, state, c.Value, c.Fixable+c.Unfixed, c.KEV, c.Fixable)
 			if len(c.Escape) > 0 {
 				line += "; escape-prone: " + strings.Join(c.Escape, ", ")
 			}
@@ -85,7 +85,10 @@ func writeExposure(b *strings.Builder, hc *HostContext) {
 // exposureConcerns turns exposure reasons into review concerns for a host
 // whose updates were all low risk.
 func exposureConcerns(hc *HostContext) []string {
-	if hc == nil || hc.Exposure.Score < risk.RollupThreshold {
+	if hc == nil {
+		return nil
+	}
+	if b := hc.Exposure.Value().Band(); b != "high" && b != "critical" {
 		return nil
 	}
 	var out []string

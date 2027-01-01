@@ -1,74 +1,47 @@
 package risk
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
 
-func TestLeafScore(t *testing.T) {
+func near(a, b float64) bool { return math.Abs(a-b) < 1e-9 }
+
+func TestLeafValue(t *testing.T) {
 	cases := []struct {
 		f    Finding
-		want int
+		want float64
 	}{
-		{Finding{KEV: true, CVSS: 2}, LeafKEV},
-		{Finding{CVSS: 9.8}, LeafCritical},
-		{Finding{CVSS: 7.5}, LeafHigh},
-		{Finding{CVSS: 3, EPSS: 0.6}, LeafHigh},
-		{Finding{CVSS: 5}, LeafMedium},
-		{Finding{CVSS: 2}, LeafLow},
-		{Finding{}, LeafLow},
-		{Finding{CVSS: 9.8, Fixable: false}, LeafCritical}, // unfixed keeps its score
-		{Finding{CVSS: 9.8, EPSS: 0.004}, LeafHigh},        // unlikely to be exploited
-		{Finding{CVSS: 9.8, EPSS: 0.01}, LeafCritical},
-		{Finding{CVSS: 9.8, EPSS: 0.004, KEV: true}, LeafKEV}, // KEV beats EPSS
+		{Finding{KEV: true, CVSS: 2}, 1},
+		{Finding{KEV: true, EPSS: 0.004}, 1}, // KEV beats EPSS
+		{Finding{CVSS: 9.8, EPSS: 0.004}, 0.004},
+		{Finding{CVSS: 3, EPSS: 0.6}, 0.6},
+		{Finding{CVSS: 9.8}, 0},                   // EPSS unknown adds nothing
+		{Finding{EPSS: 0.3, Fixable: false}, 0.3}, // unfixed keeps its value
 	}
 	for _, c := range cases {
-		if got := LeafScore(c.f); got != c.want {
-			t.Errorf("LeafScore(%+v) = %d, want %d", c.f, got, c.want)
+		if got := LeafValue(c.f); !near(got, c.want) {
+			t.Errorf("LeafValue(%+v) = %v, want %v", c.f, got, c.want)
 		}
 	}
 }
 
-func TestRollup(t *testing.T) {
-	cases := []struct {
-		name     string
-		children []int
-		mods     int
-		want     int
-	}{
-		{"empty", nil, 0, 0},
-		{"zeros", []int{0, 0}, 0, 0},
-		{"single", []int{35}, 0, 35},
-		{"below threshold adds nothing", []int{35, 35, 35}, 0, 35},
-		{"breadth", []int{80, 60, 60}, 0, 86},
-		{"breadth capped", []int{60, 60, 60, 60, 60, 60, 60, 60, 60, 60}, 0, 75},
-		{"capped at 100", []int{95, 95, 95, 95, 95, 95}, 0, 100},
-		{"modifier", []int{35}, 15, 50},
-		{"modifier alone", nil, 30, 30},
-	}
-	for _, c := range cases {
-		if got := Rollup(c.children, c.mods); got != c.want {
-			t.Errorf("%s: Rollup = %d, want %d", c.name, got, c.want)
-		}
-	}
-}
-
-func TestFindingsScore(t *testing.T) {
-	// many severe but unlikely, unfixed findings: no breadth bonus
+func TestFindingsValue(t *testing.T) {
+	// hundreds of unlikely findings add up to little
 	var quiet []Finding
-	for range 200 {
-		quiet = append(quiet, Finding{CVSS: 9.1, EPSS: 0.002}, Finding{CVSS: 7.5, EPSS: 0.03, Fixable: true})
+	for range 300 {
+		quiet = append(quiet, Finding{CVSS: 7.5, EPSS: 0.001})
 	}
-	if got := FindingsScore(quiet); got != LeafHigh {
-		t.Errorf("quiet = %d, want %d", got, LeafHigh)
+	if v := FindingsValue(quiet); !near(v.Expected, 0.3) || v.KEV != 0 || v.Band() != "low" {
+		t.Errorf("quiet = %+v %s", v, v.Band())
 	}
-	// actionable: KEV, EPSS >= 0.1, fixable CVSS >= 9 (EPSS unknown)
-	loud := []Finding{{CVSS: 9.8, Fixable: true}, {CVSS: 5, EPSS: 0.4}, {CVSS: 8, EPSS: 0.2}, {CVSS: 9.8}}
-	if got := FindingsScore(loud); got != LeafCritical+2*RollupStep {
-		t.Errorf("loud = %d", got)
+	v := FindingsValue([]Finding{{KEV: true}, {EPSS: 0.5}, {EPSS: 0.25}})
+	if !near(v.Expected, 1.75) || v.KEV != 1 || v.Band() != "critical" {
+		t.Errorf("loud = %+v %s", v, v.Band())
 	}
-	if got := FindingsScore(nil); got != 0 {
-		t.Errorf("empty = %d", got)
+	if v := FindingsValue(nil); !v.IsZero() || v.Band() != "none" {
+		t.Errorf("empty = %+v", v)
 	}
 	for _, c := range []struct {
 		f    Finding
@@ -76,9 +49,8 @@ func TestFindingsScore(t *testing.T) {
 	}{
 		{Finding{KEV: true}, true},
 		{Finding{EPSS: 0.1}, true},
-		{Finding{CVSS: 9, Fixable: true}, true},
-		{Finding{CVSS: 9}, false},
-		{Finding{CVSS: 8.9, Fixable: true, EPSS: 0.09}, false},
+		{Finding{CVSS: 9, Fixable: true}, false},
+		{Finding{EPSS: 0.09}, false},
 	} {
 		if got := Actionable(c.f); got != c.want {
 			t.Errorf("Actionable(%+v) = %v", c.f, got)
@@ -87,86 +59,103 @@ func TestFindingsScore(t *testing.T) {
 }
 
 func TestBands(t *testing.T) {
-	for score, want := range map[int]string{0: "none", 10: "low", 24: "low", 25: "medium", 54: "medium", 55: "high", 79: "high", 80: "critical", 100: "critical"} {
-		if got := ExposureBand(score); got != want {
-			t.Errorf("ExposureBand(%d) = %s, want %s", score, got, want)
+	for _, c := range []struct {
+		x    float64
+		kev  int
+		want string
+	}{
+		{0, 0, "none"}, {0.0001, 0, "low"}, {0.49, 0, "low"}, {0.5, 0, "medium"}, {1.99, 0, "medium"},
+		{2, 0, "high"}, {4.99, 0, "high"}, {5, 0, "critical"}, {500, 0, "critical"}, {0.2, 1, "critical"},
+	} {
+		if got := ExposureBand(c.x, c.kev); got != c.want {
+			t.Errorf("ExposureBand(%v, %d) = %s, want %s", c.x, c.kev, got, c.want)
 		}
 	}
 	if Band(0) != "low" {
 		t.Error("update risk band of 0 stays low")
 	}
+	for x, want := range map[float64]string{0: "0", 0.01: "<0.1", 0.2: "0.2", 1.94: "1.9", 9.96: "10", 37.05: "37"} {
+		if got := FormatExpected(x); got != want {
+			t.Errorf("FormatExpected(%v) = %s, want %s", x, got, want)
+		}
+	}
 }
 
-func TestContainerScore(t *testing.T) {
-	crit := []Finding{{CVSS: 9.1}}
-	if got := ContainerScore(ContainerInput{Running: true, Findings: crit}); got != 80 {
-		t.Errorf("running = %d", got)
+func TestContainerValue(t *testing.T) {
+	fs := []Finding{{EPSS: 0.4}, {EPSS: 0.4}}
+	if v := ContainerValue(ContainerInput{Running: true, Findings: fs}); !near(v.Expected, 0.8) {
+		t.Errorf("running = %v", v)
 	}
-	if got := ContainerScore(ContainerInput{Running: true, Escape: []string{"privileged"}, Findings: crit}); got != 90 {
-		t.Errorf("escape-prone = %d", got)
+	if v := ContainerValue(ContainerInput{Running: true, Escape: []string{"privileged"}, Findings: fs}); !near(v.Expected, 1.2) {
+		t.Errorf("escape = %v", v)
 	}
-	if got := ContainerScore(ContainerInput{Running: false, Escape: []string{"privileged"}, Findings: crit}); got != 45 {
-		t.Errorf("stopped escape-prone = %d", got)
+	if v := ContainerValue(ContainerInput{Running: false, Escape: []string{"privileged"}, Findings: fs}); !near(v.Expected, 0.6) {
+		t.Errorf("stopped escape = %v", v)
 	}
-	if got := ContainerScore(ContainerInput{Running: true, Escape: []string{"privileged"}}); got != 0 {
-		t.Errorf("no findings, no score: %d", got)
+	if v := ContainerValue(ContainerInput{Running: false, Findings: []Finding{{KEV: true}}}); v.KEV != 1 || !near(v.Expected, 0.5) || v.Band() != "critical" {
+		t.Errorf("stopped KEV = %+v", v)
+	}
+	if v := ContainerValue(ContainerInput{Running: true, Escape: []string{"privileged"}}); !v.IsZero() {
+		t.Errorf("no findings, no value: %v", v)
 	}
 }
 
 func TestHostExposure(t *testing.T) {
 	e := HostExposure(HostInput{
-		OS: []Finding{{CVSS: 5, Fixable: true}, {CVSS: 7.2, Fixable: false}},
+		OS: []Finding{{CVSS: 5, EPSS: 0.2, Fixable: true}, {CVSS: 7.2, EPSS: 0.5, Fixable: false}},
 		Containers: []ContainerInput{
 			{Name: "agent", Running: true, Escape: []string{"docker-sock"}, Findings: []Finding{{KEV: true, CVSS: 8, Fixable: true}}},
-			{Name: "old", Running: false, Findings: []Finding{{CVSS: 9.5}}},
+			{Name: "old", Running: false, Findings: []Finding{{CVSS: 9.5, EPSS: 0.8}}},
 		},
 	})
-	// os 60, agent 95+10=100 (cap), old 80/2=40 → 100 + 3 (one more ≥60) → 100
-	if e.Score != 100 || e.Band != "critical" {
-		t.Errorf("score %d %s", e.Score, e.Band)
+	// os 0.7, agent 1×1.5, old 0.8×0.5 → 2.6, and critical for the KEV
+	if !near(e.OS.Expected, 0.7) || !near(e.Containers.Expected, 1.9) || !near(e.Expected, 2.6) || e.Band != "critical" {
+		t.Errorf("exposure %+v", e)
 	}
-	if e.OS.Fixable != 1 || e.OS.Unfixed != 1 || e.Containers.KEV != 1 || e.Containers.Unfixed != 1 || e.KEV() != 1 || e.Total() != 4 {
+	if e.OS.Fixable != 1 || e.OS.Unfixed != 1 || e.OS.Actionable != 2 || e.Containers.KEV != 1 || e.Containers.Unfixed != 1 || e.KEV() != 1 || e.Total() != 4 {
 		t.Errorf("counts %+v", e)
 	}
 	if len(e.EscapeProne) != 1 || e.EscapeProne[0] != "agent" {
 		t.Errorf("escape %v", e.EscapeProne)
 	}
-	if !strings.Contains(strings.Join(e.Reasons, "|"), "known to be exploited in container images") {
-		t.Errorf("reasons %v", e.Reasons)
+	rs := strings.Join(e.Reasons, "|")
+	for _, want := range []string{"known to be exploited in container images", "OS packages: ≈0.7 likely exploitable", "container agent: ≈1.5"} {
+		if !strings.Contains(rs, want) {
+			t.Errorf("reasons %v, want %q", e.Reasons, want)
+		}
 	}
 
-	// a clean host is none; unowned executables set a floor and add
-	if e := HostExposure(HostInput{}); e.Score != 0 || e.Band != "none" {
-		t.Errorf("clean %d %s", e.Score, e.Band)
+	if e := HostExposure(HostInput{}); e.Expected != 0 || e.Band != "none" {
+		t.Errorf("clean %v %s", e.Expected, e.Band)
 	}
-	if e := HostExposure(HostInput{Unowned: 2}); e.Score != UnownedFloor || e.Band != "medium" {
-		t.Errorf("unowned floor %d %s", e.Score, e.Band)
+	// unowned executables add fixed points, capped
+	if e := HostExposure(HostInput{Unowned: 2}); !near(e.Expected, 2*UnownedPoints) || e.Band != "medium" {
+		t.Errorf("unowned %v %s", e.Expected, e.Band)
 	}
-	if e := HostExposure(HostInput{OS: []Finding{{CVSS: 5}}, Unowned: 3, RunningUnowned: 3}); e.Score != 35+UnownedMax {
-		t.Errorf("running unowned %d", e.Score)
+	if e := HostExposure(HostInput{OS: []Finding{{EPSS: 0.1}}, Unowned: 3, RunningUnowned: 2}); !near(e.Expected, 0.1+2*RunningUnownedPoints+UnownedPoints) {
+		t.Errorf("running unowned %v", e.Expected)
+	}
+	if e := HostExposure(HostInput{Unowned: 100, RunningUnowned: 100}); !near(e.Expected, UnownedMax) {
+		t.Errorf("unowned cap %v", e.Expected)
 	}
 
-	// round trip
-	if got := ParseExposure(e.JSON()); got.Score != e.Score || got.Containers != e.Containers {
+	if got := ParseExposure(e.JSON()); got.Expected != e.Expected || got.Containers != e.Containers {
 		t.Errorf("round trip %+v", got)
 	}
-	if got := ParseExposure(""); got.Score != 0 {
-		t.Error("empty parse")
+	if got := ParseExposure(""); got.Expected != 0 {
+		t.Errorf("empty parse %+v", got)
 	}
 }
 
 func TestNodeAndDatacenter(t *testing.T) {
-	// privileged LXC at ≥ 60 adds to its node; below threshold it does not
-	if got := NodeScore(10, []GuestInput{{Score: 60, PrivilegedLXC: true}}); got != 70 {
-		t.Errorf("node = %d", got)
+	own := Value{Expected: 1}
+	if v := NodeValue(own, []GuestInput{{Value: Value{Expected: 2}, PrivilegedLXC: true}, {Value: Value{Expected: 0.5, KEV: 1}}}); !near(v.Expected, 4.5) || v.KEV != 1 {
+		t.Errorf("node %+v", v)
 	}
-	if got := NodeScore(10, []GuestInput{{Score: 50, PrivilegedLXC: true}}); got != 50 {
-		t.Errorf("node below = %d", got)
+	if v := NodeValue(Value{}, nil); !v.IsZero() {
+		t.Errorf("empty node %+v", v)
 	}
-	if got := NodeScore(0, nil); got != 0 {
-		t.Errorf("empty node = %d", got)
-	}
-	if got := DatacenterScore([]int{70, 62, 20}); got != 73 {
-		t.Errorf("dc = %d", got)
+	if v := DatacenterValue([]Value{{Expected: 3}, {Expected: 1.5, KEV: 2}}); !near(v.Expected, 4.5) || v.KEV != 2 || v.Band() != "critical" {
+		t.Errorf("dc %+v", v)
 	}
 }

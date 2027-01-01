@@ -1,0 +1,73 @@
+{{define "content"}}
+<p class="crumbs"><a href="/">Hosts</a> / Apply {{.P.Title}} patches</p>
+<section class="card">{{template "patchbody" .}}</section>
+{{end}}
+
+{{define "patchmodal"}}
+<div class="modal-head">
+  <h2>Apply {{.P.Title}} patches</h2>
+  <button type="button" class="link" data-close-dialog aria-label="Close">✕</button>
+</div>
+{{template "patchbody" .}}
+{{end}}
+
+{{define "patchbody"}}
+{{$p := .P}}
+{{if eq $p.Set "security"}}<p class="muted small">Updates from a security pocket or advisory, with a vendor severity, or fixing a known CVE.</p>
+{{else if eq $p.Set "feature"}}<p class="muted small">Bug-fix and feature updates that fix no known CVE. Package removals need <b>All</b>.</p>
+{{else}}<p class="muted small">Every pending update, as a single-host apply does today.</p>{{end}}
+{{if $p.Count}}
+<form method="post" action="/patch/{{$p.Set}}" class="stack" data-patchform data-confirm="Queue {{$p.Count}} apply jobs?">
+  {{range $p.Nodes}}
+  <fieldset class="patchnode">
+    <legend><b>{{.Node}}</b> <span class="muted">· {{$p.PerNode}} at a time, {{len .Hosts}} host{{if ne (len .Hosts) 1}}s{{end}}</span></legend>
+    {{range .Hosts}}
+    <div class="patchhost">
+      <label class="check"><input type="checkbox" name="host" value="{{.ID}}" checked>
+        <b>{{.Name}}</b> <span class="muted">{{.ID}}</span></label>
+      <input type="hidden" name="scan_{{.ID}}" value="{{.ScanID}}">
+      <span>{{len .Updates}} package{{if ne (len .Updates) 1}}s{{end}}</span>
+      {{template "band" .Band}} <span class="muted">{{.MaxRisk}}</span>
+      {{if .Fixed}}<span class="muted small">{{.Fixed}} CVE fixes</span>{{end}}
+      <span class="muted small{{if .Stale}} warnline{{end}}">scanned {{ago .ScannedAt}}{{if .Stale}} · older than the scan interval{{end}}</span>
+      {{with .ReviewJob}}<div class="warnline small">LLM review #{{.}} will be cancelled</div>{{end}}
+      <details>
+        <summary class="small">packages</summary>
+        <table class="grid compact">
+        <tbody>{{range .Updates}}<tr>
+          <td><b>{{.Name}}</b>{{if .Title}} <span class="muted small">{{.Title}}</span>{{end}}</td>
+          <td class="wrap small"><span class="muted">{{or .Installed "—"}}</span> → {{or .Candidate "—"}}</td>
+          <td class="small">{{with .Fixed}}{{len .}} CVE{{if ne (len .) 1}}s{{end}}{{end}}</td>
+          <td><span class="badge b-{{if ge .RiskScore 55}}high{{else if ge .RiskScore 25}}medium{{else}}low{{end}}">{{.RiskScore}}</span></td>
+        </tr>{{end}}</tbody>
+        </table>
+      </details>
+    </div>
+    {{end}}
+  </fieldset>
+  {{end}}
+  <div class="row">
+    <label>Reboot
+      <select name="reboot">
+        <option value="if-required" selected>if the update requires it</option>
+        <option value="never">never</option>
+        <option value="always">always</option>
+      </select>
+    </label>
+  </div>
+  <label class="check"><input type="checkbox" name="no_snapshot" value="1"> skip the snapshot</label>
+  <label class="check"><input type="checkbox" name="ack_no_snapshot" value="1"> I accept that skipping the snapshot means no rollback</label>
+  <p class="muted small">Each host is snapshotted, patched, and health-checked as a separate apply job. At most {{$p.PerNode}} per Proxmox node run at once (Settings → Patching); the rest wait in the queue.</p>
+  <button class="danger" data-count>Queue {{$p.Count}} job{{if ne $p.Count 1}}s{{end}}</button>
+</form>
+{{else}}
+<p>No host has pending {{$p.Set}} updates{{if $p.UpToDate}} ({{$p.UpToDate}} up to date){{end}}.</p>
+{{end}}
+{{if $p.Skipped}}
+<details>
+  <summary class="small">Not eligible ({{len $p.Skipped}})</summary>
+  <ul class="plain small">{{range $p.Skipped}}<li><a href="{{hostURL .ID}}">{{.Name}}</a> <span class="muted">· {{.Reason}}</span></li>{{end}}</ul>
+</details>
+{{end}}
+{{if and $p.Count $p.UpToDate}}<p class="muted small">{{$p.UpToDate}} other host{{if ne $p.UpToDate 1}}s have{{else}} has{{end}} no pending {{$p.Set}} updates.</p>{{end}}
+{{end}}

@@ -49,6 +49,7 @@ var funcs = template.FuncMap{
 		return (time.Duration(b-a) * time.Second).String()
 	},
 	"join":  strings.Join,
+	"mul":   func(a, b int) int { return a * b },
 	"split": func(s string) []string { return strings.Split(s, "|") },
 	"pct":   func(f float64) string { return fmt.Sprintf("%.1f%%", f*100) },
 	"f1":    func(f float64) string { return fmt.Sprintf("%.1f", f) },
@@ -73,6 +74,8 @@ var funcs = template.FuncMap{
 		return "none"
 	},
 	"hostURL": func(id string) string { return "/hosts/" + id },
+	// optsummary describes a job's patch set, e.g. "security, 12 packages".
+	"optsummary": func(raw string) string { return patch.ParseOptions(raw).Summary() },
 }
 
 func hostIDFromPath(r *http.Request) (string, error) {
@@ -148,7 +151,7 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 	}
 	s.render(w, r, "dashboard.html", map[string]any{
 		"Title": "Dashboard", "Hosts": scoped, "Other": other, "T": t,
-		"Active": s.activeJobs(r.Context()), "PVE": s.PVE != nil,
+		"Active": s.activeJobs(r.Context()), "Waiting": s.Runner.Waiting(), "PVE": s.PVE != nil,
 	})
 }
 
@@ -164,7 +167,7 @@ func (s *Server) activeJobs(ctx context.Context) []*store.Job {
 }
 
 func (s *Server) activeFragment(w http.ResponseWriter, r *http.Request) {
-	s.fragment(w, http.StatusOK, "dashboard.html", "active", map[string]any{"Active": s.activeJobs(r.Context())})
+	s.fragment(w, http.StatusOK, "dashboard.html", "active", map[string]any{"Active": s.activeJobs(r.Context()), "Waiting": s.Runner.Waiting()})
 }
 
 func (s *Server) syncInventory(w http.ResponseWriter, r *http.Request) {
@@ -289,8 +292,13 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	// An LLM review does not block the other actions: starting one cancels
 	// the review after the user confirms.
 	reviewing := busy && active.Kind == patch.KindReview
+	sets := map[string]int{
+		store.SetAll:      len(d.Updates),
+		store.SetSecurity: len(store.FilterSet(d.Updates, store.SetSecurity)),
+		store.SetFeature:  len(store.FilterSet(d.Updates, store.SetFeature)),
+	}
 	s.render(w, r, "host.html", map[string]any{
-		"Title": d.Host.Name, "D": d, "Snapshots": snaps, "SnapErr": snapErr,
+		"Title": d.Host.Name, "D": d, "Snapshots": snaps, "SnapErr": snapErr, "Sets": sets,
 		"Busy": busy && !reviewing, "Reviewing": reviewing, "ActiveJob": active, "LLM": s.llmEnabled(r.Context()),
 	})
 }
@@ -327,6 +335,9 @@ func (s *Server) llmEnabled(ctx context.Context) bool {
 
 // optionsFromForm maps a form post to job options.
 func optionsFromForm(r *http.Request) patch.Options {
+	// The page's scan: a partial apply is refused if the host was rescanned
+	// since, because the package list shown may have changed.
+	scanID, _ := strconv.ParseInt(r.FormValue("scan_id"), 10, 64)
 	return patch.Options{
 		Refresh:     r.FormValue("refresh") == "1",
 		NoSnapshot:  r.FormValue("no_snapshot") == "1",
@@ -336,6 +347,8 @@ func optionsFromForm(r *http.Request) patch.Options {
 		// Set by the host page when its confirm dialog warned that the
 		// running LLM review will be cancelled.
 		CancelReview: r.FormValue("cancel_review") == "1",
+		Set:          r.FormValue("set"),
+		ScanID:       scanID,
 	}
 }
 
@@ -448,6 +461,10 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		"KeySet":     s.Store.Setting(ctx, "llm_api_key") != "",
 		"EnvKey":     s.Runner.LLMKeyEnv != "",
 		"Keep":       s.Store.Setting(ctx, "snapshot_keep"),
+		"PerNode":    s.Runner.PerNode(ctx),
+		"MaxPerNode": patch.MaxPerNode,
+		"Workers":    s.Runner.Workers(),
+		"NodeCount":  s.nodeCount(ctx),
 		"TokenSet":   s.Store.Setting(ctx, "api_token_hash") != "",
 		"CMode":      s.Runner.ContainerMode(ctx),
 		"TrivyImg":   s.Store.Setting(ctx, "trivy_image"),
@@ -468,6 +485,21 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.render(w, r, "settings.html", data)
+}
+
+// nodeCount is the number of PVE nodes with guests in scope.
+func (s *Server) nodeCount(ctx context.Context) int {
+	hosts, err := s.Store.Hosts(ctx)
+	if err != nil {
+		return 0
+	}
+	nodes := map[string]bool{}
+	for _, h := range hosts {
+		if h.InScope() && h.Kind != "node" && h.Node != "" {
+			nodes[h.Node] = true
+		}
+	}
+	return len(nodes)
 }
 
 func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
@@ -537,12 +569,18 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 		n := s.Store.CountUpdateEvals(ctx)
 		err = s.Store.ClearUpdateEvals(ctx)
 		msg = fmt.Sprintf("Cleared %d cached LLM evaluations", n)
-	case "general":
+	case "general", "patching":
 		n, e := strconv.Atoi(r.FormValue("snapshot_keep"))
-		if e != nil || n < 1 || n > 20 {
+		per, pe := strconv.Atoi(r.FormValue("patch_per_node"))
+		switch {
+		case e != nil || n < 1 || n > 20:
 			err = errors.New("snapshots to keep must be between 1 and 20")
-		} else {
-			err = set("snapshot_keep", strconv.Itoa(n))
+		case r.FormValue("patch_per_node") != "" && (pe != nil || per < 1 || per > patch.MaxPerNode):
+			err = fmt.Errorf("guests patched at once per node must be between 1 and %d", patch.MaxPerNode)
+		default:
+			if err = set("snapshot_keep", strconv.Itoa(n)); err == nil && r.FormValue("patch_per_node") != "" {
+				err = set("patch_per_node", strconv.Itoa(per))
+			}
 		}
 	case "containers":
 		mode := r.FormValue("mode")

@@ -22,6 +22,15 @@
 {{template "active" .}}
 
 {{if .Hosts}}
+<div class="patchbar">
+  <button class="danger" hx-get="/patch/security" hx-target="#patchdialog">Apply Security Patches</button>
+  <button hx-get="/patch/feature" hx-target="#patchdialog">Apply Feature Patches</button>
+  <button hx-get="/patch/all" hx-target="#patchdialog">Apply All Patches</button>
+</div>
+<dialog id="patchdialog" class="modal"></dialog>
+{{end}}
+
+{{if .Hosts}}
 <table class="grid hosts">
 <thead><tr><th>Host</th><th>OS</th><th>Updates</th><th>Patch risk</th><th>Vulns fixed</th><th>KEV</th><th>Max CVSS</th><th>Reboot</th><th>Scanned</th></tr></thead>
 <tbody>
@@ -64,7 +73,7 @@
 <section class="card">
   <h2>Running now</h2>
   <ul class="plain">
-  {{range .Active}}<li>{{template "status" .Status}} <a href="/jobs/{{.ID}}">#{{.ID}} {{.Kind}}</a> on <a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a> <span class="muted">{{ago .CreatedAt}}</span></li>{{end}}
+  {{range .Active}}<li>{{template "status" .Status}} <a href="/jobs/{{.ID}}">#{{.ID}} {{.Kind}}</a>{{with optsummary .Options}} <span class="muted">({{.}})</span>{{end}} on <a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a>{{with index $.Waiting .ID}} <span class="muted">· waiting for {{.}}</span>{{end}} <span class="muted">{{ago .CreatedAt}}</span></li>{{end}}
   </ul>
 </section>
 {{end}}

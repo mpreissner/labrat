@@ -3,7 +3,7 @@
 {{define "jobrow"}}<tr>
   <td data-l="Job"><a href="/jobs/{{.ID}}">#{{.ID}}</a></td>
   <td data-l="Host"><a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a></td>
-  <td data-l="Kind">{{.Kind}}</td>
+  <td data-l="Kind">{{.Kind}}{{with optsummary .Options}} <span class="muted small">({{.}})</span>{{end}}</td>
   <td data-l="Status">{{template "status" .Status}}</td>
   <td data-l="Created">{{ago .CreatedAt}}</td>
   <td data-l="Took">{{dur .StartedAt .FinishedAt}}</td>

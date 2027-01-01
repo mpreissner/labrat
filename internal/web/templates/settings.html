@@ -60,8 +60,11 @@
 </section>
 
 <section class="card">
-  <h2>Snapshots</h2>
-  <form method="post" action="/settings/general" class="row">
+  <h2>Patching</h2>
+  <p class="muted">Guest applies and rollbacks on the same Proxmox node run at most this many at a time, from the patch buttons, the host page and the API alike. The rest wait in the queue without holding a worker. Applying to a node itself takes it exclusively.</p>
+  {{if and .NodeCount (ge (mul .NodeCount .PerNode) .Workers)}}<div class="flash warn">{{.NodeCount}} nodes × {{.PerNode}} lets applies use all {{.Workers}} workers, so scans wait while patching. Raise <code>LABRAT_WORKERS</code> or lower the limit.</div>{{end}}
+  <form method="post" action="/settings/patching" class="row">
+    <label>Guests patched at once per node<input type="number" name="patch_per_node" min="1" max="{{.MaxPerNode}}" value="{{.PerNode}}"></label>
     <label>labrat snapshots to keep per guest<input type="number" name="snapshot_keep" min="1" max="20" value="{{.Keep}}"></label>
     <button>Save</button>
   </form>

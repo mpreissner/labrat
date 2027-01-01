@@ -65,3 +65,13 @@ details summary{cursor:pointer;font-weight:600}
   table.grid td[data-l]::before{content:attr(data-l);display:inline-block;min-width:96px;color:var(--muted);font-size:12px}
   table.grid td[colspan]::before{content:none}
 }
+dialog.modal{width:min(900px,96vw);max-height:90vh;overflow:auto;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:12px;padding:14px 18px}
+dialog.modal::backdrop{background:rgba(0,0,0,.45)}
+.modal-head{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.modal-head h2{margin:0}
+.patchbar{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}
+fieldset.patchnode{border:1px solid var(--line);border-radius:10px;padding:8px 12px;margin:0}
+.patchhost{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 12px;padding:6px 0;border-bottom:1px solid var(--line)}
+.patchhost:last-child{border-bottom:0}
+.patchhost details{flex-basis:100%}
+table.grid.compact td{padding:4px 8px}

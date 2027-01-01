@@ -301,3 +301,42 @@ func TestFailedScriptShared(t *testing.T) {
 		t.Fatalf("ParseFailed = %v", got)
 	}
 }
+
+func TestPackageArgs(t *testing.T) {
+	got, err := PackageArgs(false, []string{"libssl3", "linux-image-6.1.0-20-amd64", "libstdc++6", "libssl3", "python3.11:amd64"})
+	if err != nil || strings.Join(got, " ") != "libssl3 linux-image-6.1.0-20-amd64 libstdc++6 python3.11:amd64" {
+		t.Fatalf("linux args = %v, %v", got, err)
+	}
+	for _, bad := range []string{"", "-y", "a b", "vim;reboot", "x$(id)", "a'b", "a\nb", "*"} {
+		if _, err := PackageArgs(false, []string{bad}); err == nil {
+			t.Errorf("linux name %q accepted", bad)
+		}
+	}
+	got, err = PackageArgs(true, []string{"KB5034441,KB5034439", "KB5034441", "0A1B2C3D-0000-1111-2222-333344445555"})
+	if err != nil || strings.Join(got, " ") != "KB5034441 KB5034439 0a1b2c3d-0000-1111-2222-333344445555" {
+		t.Fatalf("windows args = %v, %v", got, err)
+	}
+	for _, bad := range []string{"vim", "KB12;x", "KB", "kb123", "KB1,", "KB1'"} {
+		if _, err := PackageArgs(true, []string{bad}); err == nil {
+			t.Errorf("windows name %q accepted", bad)
+		}
+	}
+}
+
+func TestApplyScriptPackages(t *testing.T) {
+	full, err := ApplyScript(false, nil)
+	if err != nil || !strings.Contains(full, "LABRAT_PACKAGES=''\n") || strings.Contains(full, packagesMarker) {
+		t.Fatalf("full script not spliced: %v", err)
+	}
+	sub, _ := ApplyScript(false, []string{"openssl", "libssl3"})
+	if !strings.Contains(sub, "LABRAT_PACKAGES='openssl libssl3'\n") {
+		t.Error("linux subset not spliced")
+	}
+	win, _ := ApplyScript(true, []string{"KB1,KB2"})
+	if !strings.Contains(win, "$labratPackages = @('KB1','KB2')\n") || strings.Contains(win, packagesMarker) {
+		t.Error("windows subset not spliced")
+	}
+	if _, err := ApplyScript(false, []string{"a;b"}); err == nil {
+		t.Error("bad name spliced")
+	}
+}

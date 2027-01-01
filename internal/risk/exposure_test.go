@@ -18,6 +18,9 @@ func TestLeafScore(t *testing.T) {
 		{Finding{CVSS: 2}, LeafLow},
 		{Finding{}, LeafLow},
 		{Finding{CVSS: 9.8, Fixable: false}, LeafCritical}, // unfixed keeps its score
+		{Finding{CVSS: 9.8, EPSS: 0.004}, LeafHigh},        // unlikely to be exploited
+		{Finding{CVSS: 9.8, EPSS: 0.01}, LeafCritical},
+		{Finding{CVSS: 9.8, EPSS: 0.004, KEV: true}, LeafKEV}, // KEV beats EPSS
 	}
 	for _, c := range cases {
 		if got := LeafScore(c.f); got != c.want {
@@ -46,6 +49,39 @@ func TestRollup(t *testing.T) {
 	for _, c := range cases {
 		if got := Rollup(c.children, c.mods); got != c.want {
 			t.Errorf("%s: Rollup = %d, want %d", c.name, got, c.want)
+		}
+	}
+}
+
+func TestFindingsScore(t *testing.T) {
+	// many severe but unlikely, unfixed findings: no breadth bonus
+	var quiet []Finding
+	for range 200 {
+		quiet = append(quiet, Finding{CVSS: 9.1, EPSS: 0.002}, Finding{CVSS: 7.5, EPSS: 0.03, Fixable: true})
+	}
+	if got := FindingsScore(quiet); got != LeafHigh {
+		t.Errorf("quiet = %d, want %d", got, LeafHigh)
+	}
+	// actionable: KEV, EPSS >= 0.1, fixable CVSS >= 9 (EPSS unknown)
+	loud := []Finding{{CVSS: 9.8, Fixable: true}, {CVSS: 5, EPSS: 0.4}, {CVSS: 8, EPSS: 0.2}, {CVSS: 9.8}}
+	if got := FindingsScore(loud); got != LeafCritical+2*RollupStep {
+		t.Errorf("loud = %d", got)
+	}
+	if got := FindingsScore(nil); got != 0 {
+		t.Errorf("empty = %d", got)
+	}
+	for _, c := range []struct {
+		f    Finding
+		want bool
+	}{
+		{Finding{KEV: true}, true},
+		{Finding{EPSS: 0.1}, true},
+		{Finding{CVSS: 9, Fixable: true}, true},
+		{Finding{CVSS: 9}, false},
+		{Finding{CVSS: 8.9, Fixable: true, EPSS: 0.09}, false},
+	} {
+		if got := Actionable(c.f); got != c.want {
+			t.Errorf("Actionable(%+v) = %v", c.f, got)
 		}
 	}
 }

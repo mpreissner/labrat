@@ -21,6 +21,18 @@ const (
 	LeafLow      = 10 // anything else
 )
 
+// EPSS thresholds (FIRST's probability of exploitation in the next 30 days).
+// FIRST never publishes a score of exactly 0, so 0 means "not known" and
+// never lowers a score.
+const (
+	// EPSSUnlikely: a CVSS >= 9 finding below this is scored high, not
+	// critical: severe on paper, but nobody is expected to exploit it.
+	EPSSUnlikely = 0.01
+	// EPSSActionable: a finding at or above this counts toward the breadth
+	// bonus whatever its CVSS.
+	EPSSActionable = 0.1
+)
+
 // Roll-up weights.
 const (
 	// RollupThreshold is the child score that counts toward the breadth bonus.
@@ -52,12 +64,13 @@ type Finding struct {
 }
 
 // LeafScore scores one finding. Unfixed findings keep their score: there
-// being no fix does not make a vulnerability less exploitable.
+// being no fix does not make a vulnerability less exploitable. A CVSS >= 9
+// finding with a known EPSS below EPSSUnlikely is scored high.
 func LeafScore(f Finding) int {
 	switch {
 	case f.KEV:
 		return LeafKEV
-	case f.CVSS >= 9:
+	case f.CVSS >= 9 && (f.EPSS == 0 || f.EPSS >= EPSSUnlikely):
 		return LeafCritical
 	case f.CVSS >= 7 || f.EPSS >= 0.5:
 		return LeafHigh
@@ -65,6 +78,31 @@ func LeafScore(f Finding) int {
 		return LeafMedium
 	}
 	return LeafLow
+}
+
+// Actionable reports whether a finding counts toward the breadth bonus: it
+// is known to be exploited, likely to be exploited, or critical and fixable.
+// Hundreds of low-probability findings are normal on any distro and must not
+// push every host to critical.
+func Actionable(f Finding) bool {
+	return f.KEV || f.EPSS >= EPSSActionable || (f.Fixable && f.CVSS >= 9)
+}
+
+// FindingsScore rolls up one source's findings: the worst leaf, plus
+// RollupStep for every actionable finding beyond the first (at most
+// RollupStepMax), capped at 100.
+func FindingsScore(fs []Finding) int {
+	best, act := 0, 0
+	for _, f := range fs {
+		best = max(best, LeafScore(f))
+		if Actionable(f) {
+			act++
+		}
+	}
+	if act > 1 {
+		best += min(RollupStep*(act-1), RollupStepMax)
+	}
+	return min(best, 100)
 }
 
 // Rollup combines child scores: the worst child, plus RollupStep for every
@@ -97,10 +135,11 @@ func ExposureBand(score int) string {
 
 // Counts tallies the findings of one source.
 type Counts struct {
-	Fixable int `json:"fixable"`
-	Unfixed int `json:"unfixed"`
-	KEV     int `json:"kev"`
-	Score   int `json:"score"`
+	Fixable    int `json:"fixable"`
+	Unfixed    int `json:"unfixed"`
+	KEV        int `json:"kev"`
+	Actionable int `json:"actionable"`
+	Score      int `json:"score"`
 }
 
 func (c Counts) Total() int { return c.Fixable + c.Unfixed }
@@ -113,6 +152,9 @@ func (c *Counts) add(f Finding) {
 	}
 	if f.KEV {
 		c.KEV++
+	}
+	if Actionable(f) {
+		c.Actionable++
 	}
 }
 
@@ -161,11 +203,7 @@ type ContainerInput struct {
 // ContainerScore scores a container: its image's findings, plus EscapeBonus
 // when it is escape-prone; a stopped container counts half.
 func ContainerScore(c ContainerInput) int {
-	leaves := make([]int, len(c.Findings))
-	for i, f := range c.Findings {
-		leaves[i] = LeafScore(f)
-	}
-	s := Rollup(leaves, 0)
+	s := FindingsScore(c.Findings)
 	if s > 0 && len(c.Escape) > 0 {
 		s = min(s+EscapeBonus, 100)
 	}
@@ -191,19 +229,15 @@ func HostExposure(in HostInput) Exposure {
 	e.PrivilegedLXC = in.PrivilegedLXC
 	e.Unowned, e.RunningUnowned = in.Unowned, in.RunningUnowned
 
-	osLeaves := make([]int, len(in.OS))
-	for i, f := range in.OS {
-		osLeaves[i] = LeafScore(f)
+	for _, f := range in.OS {
 		e.OS.add(f)
 	}
-	e.OS.Score = Rollup(osLeaves, 0)
+	e.OS.Score = FindingsScore(in.OS)
 
-	swLeaves := make([]int, len(in.Software))
-	for i, f := range in.Software {
-		swLeaves[i] = LeafScore(f)
+	for _, f := range in.Software {
 		e.Software.add(f)
 	}
-	e.Software.Score = Rollup(swLeaves, 0)
+	e.Software.Score = FindingsScore(in.Software)
 
 	children := []int{e.OS.Score, e.Software.Score}
 	type scored struct {
@@ -252,7 +286,7 @@ func HostExposure(in HostInput) Exposure {
 		e.Reasons = append(e.Reasons, fmt.Sprintf("%s that no package owns", plural(in.Unowned, "executable", "executables")))
 	}
 	if e.OS.Score >= RollupThreshold {
-		e.Reasons = append(e.Reasons, fmt.Sprintf("OS packages score %d (%d fixable, %d unfixed)", e.OS.Score, e.OS.Fixable, e.OS.Unfixed))
+		e.Reasons = append(e.Reasons, fmt.Sprintf("OS packages score %d (%d actionable of %d: %d fixable, %d unfixed)", e.OS.Score, e.OS.Actionable, e.OS.Total(), e.OS.Fixable, e.OS.Unfixed))
 	}
 	sort.SliceStable(worst, func(a, b int) bool { return worst[a].score > worst[b].score })
 	for i, w := range worst {

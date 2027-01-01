@@ -270,9 +270,15 @@ func (r *Runner) freezeSet(ctx context.Context, h *store.Host, opts *Options) er
 	if err != nil {
 		return err
 	}
+	// Names repeat across architectures and in scans stored before dnf
+	// duplicates were dropped; the frozen list holds each name once.
 	opts.Packages = nil
+	seen := map[string]bool{}
 	for _, u := range ups {
-		opts.Packages = append(opts.Packages, u.Name)
+		if !seen[u.Name] {
+			seen[u.Name] = true
+			opts.Packages = append(opts.Packages, u.Name)
+		}
 	}
 	if len(opts.Packages) == 0 {
 		return fmt.Errorf("no pending %s updates", opts.Set)

@@ -340,3 +340,22 @@ func TestApplyScriptPackages(t *testing.T) {
 		t.Error("bad name spliced")
 	}
 }
+
+// dnf lists a build once per enabled repo that carries it; each package is
+// kept once per architecture.
+func TestParseDnfCheckUpdateDedupes(t *testing.T) {
+	got := ParseDnfCheckUpdate([]string{
+		"crypto-policies.noarch   20260714-1.git65b74f7.0.1.el9   ol9_baseos_latest",
+		"crypto-policies.noarch   20260714-1.git65b74f7.0.1.el9   ol9_baseos_mirror",
+		"glibc.x86_64             2.34-200.0.1.el9                ol9_baseos_latest",
+		"glibc.i686               2.34-200.0.1.el9                ol9_baseos_latest",
+		"glibc.x86_64             2.34-200.0.1.el9                ol9_baseos_mirror",
+	})
+	var names []string
+	for _, u := range got {
+		names = append(names, u.Name+"."+u.Arch)
+	}
+	if strings.Join(names, ",") != "crypto-policies.noarch,glibc.x86_64,glibc.i686" {
+		t.Fatalf("updates = %v", names)
+	}
+}

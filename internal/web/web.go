@@ -49,22 +49,35 @@ type Server struct {
 	Version string
 
 	pages    map[string]*template.Template
+	console  map[string]bool // pages drawn inside the console shell
 	throttle loginThrottle
 }
 
+// Templates shared by every page set, and pages drawn without the console.
+var (
+	shared = map[string]bool{"bare.html": true, "console.html": true, "tree.html": true, "tasks.html": true, "partials.html": true}
+	bare   = map[string]bool{"login.html": true}
+)
+
 // New parses templates and returns a server.
 func New(st *store.Store, rn *patch.Runner, client *pve.Client, rr *remote.Runner, version string) (*Server, error) {
-	s := &Server{Store: st, Runner: rn, PVE: client, Remote: rr, Version: version, pages: map[string]*template.Template{}}
+	s := &Server{Store: st, Runner: rn, PVE: client, Remote: rr, Version: version, pages: map[string]*template.Template{}, console: map[string]bool{}}
 	files, err := fs.Glob(templateFS, "templates/*.html")
 	if err != nil {
 		return nil, err
 	}
 	for _, f := range files {
 		name := strings.TrimPrefix(f, "templates/")
-		if name == "layout.html" || name == "partials.html" {
+		if shared[name] {
 			continue
 		}
-		t, err := template.New(name).Funcs(funcs).ParseFS(templateFS, "templates/layout.html", "templates/partials.html", f)
+		set := []string{"templates/console.html", "templates/tree.html", "templates/tasks.html", "templates/partials.html", f}
+		if bare[name] {
+			set = []string{"templates/bare.html", f}
+		} else {
+			s.console[name] = true
+		}
+		t, err := template.New(name).Funcs(funcs).ParseFS(templateFS, set...)
 		if err != nil {
 			return nil, fmt.Errorf("parse %s: %w", name, err)
 		}
@@ -116,6 +129,9 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("POST /logout", s.logout)
 	ui.HandleFunc("GET /{$}", s.dashboard)
 	ui.HandleFunc("GET /fragments/active", s.activeFragment)
+	ui.HandleFunc("GET /fragments/tree", s.treeFragment)
+	ui.HandleFunc("GET /fragments/tasks", s.tasksFragment)
+	ui.HandleFunc("GET /hosts/{kind}/{name}/containers/{cid}", s.containerPage)
 	ui.HandleFunc("POST /sync", s.syncInventory)
 	ui.HandleFunc("POST /scan-all", s.scanAll)
 	ui.HandleFunc("GET /hosts/{kind}/{name}", s.hostPage)
@@ -332,7 +348,20 @@ func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, dat
 }
 
 func (s *Server) renderStatus(w http.ResponseWriter, r *http.Request, code int, page string, data map[string]any) {
-	s.execute(w, code, page, "layout", s.withCommon(r, data))
+	data = s.withCommon(r, data)
+	if !s.console[page] {
+		s.execute(w, code, page, "layout", data)
+		return
+	}
+	// The same URL answers with the whole console or, for a boosted
+	// navigation, only the workspace.
+	w.Header().Add("Vary", "HX-Request, HX-Target")
+	if isBoosted(r) {
+		s.execute(w, code, page, "boosted", data)
+		return
+	}
+	s.shell(r.Context(), data)
+	s.execute(w, code, page, "layout", data)
 }
 
 // fragment renders a named template from a page set without the layout.

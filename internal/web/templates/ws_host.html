@@ -1,11 +1,14 @@
 {{define "content"}}
 {{$h := .D.Host}}{{$s := $h.Scan}}
-<p class="crumbs"><a href="/">Hosts</a> / {{$h.ID}}</p>
 <div class="titlebar">
-  <h1>{{$h.Name}}</h1>
+  <h1><svg class="ic"><use href="/static/icons.svg#{{$h.Kind}}"/></svg> {{$h.Name}} <span class="muted small">{{$h.ID}}{{with $h.Node}}{{if ne . $h.Name}} · {{.}}{{end}}{{end}}</span></h1>
   <div class="actions">
     {{if .LLM}}{{if $s}}<form method="post" action="/hosts/{{$h.ID}}/review" class="inline"><button {{if or .Busy .Reviewing}}disabled{{end}}>LLM review</button></form>{{end}}{{end}}
-    <form method="post" action="/hosts/{{$h.ID}}/scan" class="inline"{{if .Reviewing}} data-confirm="{{template "reviewwarn" .}} Scan {{$h.Name}} anyway?"{{end}}>
+    {{if eq $h.Kind "node"}}{{if .Guests}}
+    <button class="danger" hx-get="/patch/security?node={{$h.Name}}" hx-target="#patchdialog" hx-swap="innerHTML">Security patches</button>
+    <button hx-get="/patch/all?node={{$h.Name}}" hx-target="#patchdialog" hx-swap="innerHTML">All patches</button>
+    {{end}}{{end}}
+    <form method="post" action="/hosts/{{$h.ID}}/scan" class="inline"{{if .Reviewing}} hx-confirm="{{template "reviewwarn" .}} Scan {{$h.Name}} anyway?"{{end}}>
       {{if .Reviewing}}<input type="hidden" name="cancel_review" value="1">{{end}}
       <label class="check"><input type="checkbox" name="refresh" value="1" checked> refresh metadata</label>
       <button class="primary" {{if or .Busy (not $h.InScope)}}disabled{{end}}>Scan</button>
@@ -14,7 +17,9 @@
 </div>
 {{if .Busy}}<div class="flash">Job <a href="/jobs/{{.ActiveJob.ID}}">#{{.ActiveJob.ID}} {{.ActiveJob.Kind}}</a> is {{.ActiveJob.Status}}.</div>{{end}}
 {{if .Reviewing}}<div class="flash">LLM review <a href="/jobs/{{.ActiveJob.ID}}">#{{.ActiveJob.ID}}</a> is {{.ActiveJob.Status}}. Scanning, applying or rolling back now cancels it.</div>{{end}}
+{{template "tabs" .}}
 
+{{if eq .Tab "summary"}}
 <dl class="facts">
   <div><dt>Kind</dt><dd>{{$h.Kind}}{{if $h.VMID}} {{$h.VMID}}{{end}}</dd></div>
   <div><dt>Node</dt><dd>{{$h.Node}}</dd></div>
@@ -29,14 +34,22 @@
   <div><dt>Scanned</dt><dd>{{ts .FinishedAt}}</dd></div>
   {{end}}
 </dl>
-
 {{with .D.LastError}}<div class="flash err">Last scan failed {{ago .FinishedAt}}: {{.Error}}</div>{{end}}
 {{with $s}}
   {{if eq .Status "unsupported"}}<div class="flash warn">{{.Error}} Exclude this host to hide it from the dashboard.</div>{{end}}
   {{with .FailedServices}}<div class="flash warn">Failed services before patching: {{join . ", "}}</div>{{end}}
   {{range .Warnings}}<div class="flash warn">{{.}}</div>{{end}}
 {{end}}
-
+{{if eq $h.Kind "node"}}
+<section class="tiles">
+  <div class="tile"><b>{{len .Guests}}</b><span>guests</span></div>
+  <div class="tile"><b>{{.Roll.Updates}}</b><span>pending updates</span></div>
+  <div class="tile {{if .Roll.KEV}}hot{{end}}"><b>{{.Roll.KEV}}</b><span>known exploited</span></div>
+  <div class="tile"><b>{{.Roll.Reboot}}</b><span>need reboot</span></div>
+  <div class="tile {{if .Roll.Failed}}warm{{end}}"><b>{{.Roll.Failed}}</b><span>failed services</span></div>
+  <div class="tile"><b>{{.Roll.Unscanned}}</b><span>not scanned</span></div>
+</section>
+{{end}}
 {{with .D.Review}}
 <section class="card review">
   <h2>LLM review {{template "band" .Risk}} <span class="muted small">{{.Model}} · {{ago .CreatedAt}} · advisory only</span></h2>
@@ -48,10 +61,14 @@
 </section>
 {{end}}
 
-{{if and $s $h.InScope (eq $s.Status "ok")}}
+{{else if eq .Tab "guests"}}
+{{template "hoststable" .Guests}}
+
+{{else if eq .Tab "updates"}}
+{{if and $s $h.InScope (eq $s.Status "ok") $s.UpdateCount}}
 <section class="card">
   <h2>Apply updates</h2>
-  <form method="post" action="/hosts/{{$h.ID}}/apply" class="stack" data-confirm="{{if .Reviewing}}{{template "reviewwarn" .}} {{end}}Apply the selected updates to {{$h.Name}}?">
+  <form method="post" action="/hosts/{{$h.ID}}/apply" class="stack" hx-confirm="{{if .Reviewing}}{{template "reviewwarn" .}} {{end}}Apply the selected updates to {{$h.Name}}?">
     {{if .Reviewing}}<input type="hidden" name="cancel_review" value="1">{{end}}
     <input type="hidden" name="scan_id" value="{{$h.LastScanID}}">
     {{if eq $h.Platform "alpine"}}<input type="hidden" name="set" value="all">
@@ -82,13 +99,31 @@
   </form>
 </section>
 {{end}}
+{{template "updatestable" .}}
 
-{{if ne $h.Kind "node"}}
+{{else if eq .Tab "vulns"}}
+{{template "vulnstable" .D.Vulns}}
+
+{{else if eq .Tab "containers"}}
+<table class="grid">
+<thead><tr><th>Container</th><th>Image</th><th>State</th><th>Image update</th><th>CVEs</th></tr></thead>
+<tbody>
+{{range .D.Containers}}<tr>
+  <td data-l="Container"><a href="/hosts/{{$.D.Host.ID}}/containers/{{.ID}}">{{.Name}}</a>{{if .Project}}<div class="muted small">{{.Project}}{{with .Service}} / {{.}}{{end}}</div>{{end}}</td>
+  <td data-l="Image" class="wrap small">{{.ImageRef}}{{with .ImageOS}}<div class="muted">{{.}}</div>{{end}}</td>
+  <td data-l="State">{{if eq .State "running"}}<span class="badge st-ok">running</span>{{else}}<span class="badge">{{.State}}</span>{{end}}</td>
+  <td data-l="Image update">{{if eq .UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq .UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{.UpdateStatus}}</span>{{end}}{{with .UpdateDetail}}<div class="muted small wrap">{{.}}</div>{{end}}</td>
+  <td data-l="CVEs">{{if .Scanned}}{{if .VulnTotal}}{{with index .Counts "critical"}}<span class="badge sev-critical">{{.}} critical</span> {{end}}{{with index .Counts "high"}}<span class="badge sev-high">{{.}} high</span> {{end}}{{with index .Counts "medium"}}<span class="badge sev-medium">{{.}} medium</span> {{end}}{{with index .Counts "low"}}<span class="badge sev-low">{{.}} low</span> {{end}}{{if .KEV}}<span class="badge sev-critical">{{.KEV}} KEV</span>{{end}}<div class="muted small">{{.Fixable}} of {{.VulnTotal}} fixed upstream{{if .MaxCVSS}}; max CVSS {{f1 .MaxCVSS}}{{end}}</div>{{else}}<span class="badge st-ok">none known</span>{{end}}{{else if .ScanError}}<span class="badge st-failed">not scanned</span><div class="muted small wrap">{{.ScanError}}</div>{{else}}<span class="muted">pending</span>{{end}}{{with .SBOMNote}}<div class="muted small">{{.}}</div>{{end}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+
+{{else if eq .Tab "snapshots"}}
 <section class="card">
   <h2>Snapshots</h2>
   {{with .SnapErr}}<p class="muted">Could not list snapshots: {{.}}</p>{{end}}
   {{if .Snapshots}}
-  <form method="post" action="/hosts/{{$h.ID}}/rollback" class="stack" data-confirm="{{if .Reviewing}}{{template "reviewwarn" .}} {{end}}Roll {{$h.Name}} back? Everything since the snapshot is lost.">
+  <form method="post" action="/hosts/{{$h.ID}}/rollback" class="stack" hx-confirm="{{if .Reviewing}}{{template "reviewwarn" .}} {{end}}Roll {{$h.Name}} back? Everything since the snapshot is lost.">
     {{if .Reviewing}}<input type="hidden" name="cancel_review" value="1">{{end}}
     <label>Roll back to
       <select name="snapshot">{{range .Snapshots}}<option value="{{.Name}}">{{.Name}} ({{ts .SnapTime}})</option>{{end}}</select>
@@ -97,10 +132,27 @@
   </form>
   {{else if not .SnapErr}}<p class="muted">No labrat snapshots.</p>{{end}}
 </section>
+
+{{else if eq .Tab "tasks"}}
+{{template "jobstable" .Jobs}}
+
+{{else if eq .Tab "options"}}
+<section class="card">
+  <h2>Scope</h2>
+  {{if $h.Excluded}}
+  <form method="post" action="/hosts/{{$h.ID}}/include" class="inline"><button>Include in scope</button></form>
+  {{else}}
+  <form method="post" action="/hosts/{{$h.ID}}/exclude" class="inline"><button>Exclude (virtual appliance, unmanaged)</button></form>
+  {{end}}
+  {{if not $h.Present}}
+  <form method="post" action="/hosts/{{$h.ID}}/forget" class="inline" hx-confirm="Remove {{$h.Name}} and its history?"><button class="danger">Remove from labrat</button></form>
+  {{end}}
+  <p class="muted small">You can also tag the guest <code>labrat-ignore</code> in Proxmox.</p>
+</section>
+{{end}}
 {{end}}
 
-{{if .D.Updates}}
-<h2>Pending updates ({{len .D.Updates}})</h2>
+{{define "updatestable"}}{{if .D.Updates}}
 <table class="grid">
 <thead><tr><th>Package</th><th>Version</th><th>Risk</th>{{if .D.Evals}}<th>LLM</th>{{end}}<th>Why</th><th>Vulns fixed</th></tr></thead>
 <tbody>
@@ -114,82 +166,6 @@
 </tr>{{end}}
 </tbody>
 </table>
-{{else if $s}}{{if eq $s.Status "ok"}}<p class="muted">Up to date.</p>{{end}}{{end}}
-
-{{if .D.Vulns}}
-<h2>Vulnerabilities ({{len .D.Vulns}})</h2>
-<table class="grid">
-<thead><tr><th>ID</th><th>Score</th><th>KEV</th><th>EPSS</th><th>Packages</th><th>Status</th><th>Summary</th></tr></thead>
-<tbody>
-{{range .D.Vulns}}<tr>
-  <td data-l="ID"><a href="{{.URL}}" rel="noopener noreferrer" target="_blank">{{.ID}}</a>{{if .CVEs}}<div class="muted small">{{join .CVEs " "}}</div>{{end}}</td>
-  <td data-l="Score">{{if .CVSSScore}}<span class="badge sev-{{sev .CVSSScore}}">{{f1 .CVSSScore}}</span>{{else}}{{or .Severity "—"}}{{end}}</td>
-  <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">KEV</span>{{end}}</td>
-  <td data-l="EPSS">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
-  <td data-l="Packages" class="wrap small">{{join .Packages ", "}}</td>
-  <td data-l="Status">{{if eq .Status "fixed"}}<span class="badge st-ok">fixed by update</span>{{else}}<span class="badge st-degraded">open</span>{{end}}</td>
-  <td data-l="Summary" class="wrap small">{{.Summary}}</td>
-</tr>{{end}}
-</tbody>
-</table>
-{{end}}
-
-{{if .D.Containers}}
-<h2>Containers ({{len .D.Containers}})</h2>
-<table class="grid">
-<thead><tr><th>Container</th><th>Image</th><th>State</th><th>Image update</th><th>CVEs</th></tr></thead>
-<tbody>
-{{range .D.Containers}}<tr>
-  <td data-l="Container">{{.Name}}{{if .Project}}<div class="muted small">{{.Project}}{{with .Service}} / {{.}}{{end}}</div>{{end}}</td>
-  <td data-l="Image" class="wrap small">{{.ImageRef}}{{with .ImageOS}}<div class="muted">{{.}}</div>{{end}}</td>
-  <td data-l="State">{{if eq .State "running"}}<span class="badge st-ok">running</span>{{else}}<span class="badge">{{.State}}</span>{{end}}</td>
-  <td data-l="Image update">{{if eq .UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq .UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{.UpdateStatus}}</span>{{end}}{{with .UpdateDetail}}<div class="muted small wrap">{{.}}</div>{{end}}</td>
-  <td data-l="CVEs">{{if .Scanned}}{{if .VulnTotal}}{{with index .Counts "critical"}}<span class="badge sev-critical">{{.}} critical</span> {{end}}{{with index .Counts "high"}}<span class="badge sev-high">{{.}} high</span> {{end}}{{with index .Counts "medium"}}<span class="badge sev-medium">{{.}} medium</span> {{end}}{{with index .Counts "low"}}<span class="badge sev-low">{{.}} low</span> {{end}}{{if .KEV}}<span class="badge sev-critical">{{.KEV}} KEV</span>{{end}}<div class="muted small">{{.Fixable}} of {{.VulnTotal}} fixed upstream{{if .MaxCVSS}}; max CVSS {{f1 .MaxCVSS}}{{end}}</div>{{else}}<span class="badge st-ok">none known</span>{{end}}{{else if .ScanError}}<span class="badge st-failed">not scanned</span><div class="muted small wrap">{{.ScanError}}</div>{{else}}<span class="muted">pending</span>{{end}}{{with .SBOMNote}}<div class="muted small">{{.}}</div>{{end}}</td>
-</tr>{{end}}
-</tbody>
-</table>
-{{range $id, $vs := .D.ImageVulns}}{{if $vs}}
-<details class="card">
-  <summary>{{range $.D.Containers}}{{if eq .ImageID $id}}{{.ImageRef}} {{break}}{{end}}{{end}}: {{len $vs}} findings{{with index $.D.ImageVulnMore $id}} (and {{.}} more){{end}}</summary>
-  <table class="grid">
-  <thead><tr><th>ID</th><th>Severity</th><th>KEV</th><th>EPSS</th><th>Package</th><th>Installed</th><th>Fixed in</th><th>Title</th></tr></thead>
-  <tbody>
-  {{range $vs}}<tr>
-    <td data-l="ID">{{if .URL}}<a href="{{.URL}}" rel="noopener noreferrer" target="_blank">{{.VulnID}}</a>{{else}}{{.VulnID}}{{end}}</td>
-    <td data-l="Severity"><span class="badge sev-{{if eq .Severity "unknown"}}low{{else}}{{.Severity}}{{end}}">{{.Severity}}{{if .CVSSScore}} {{f1 .CVSSScore}}{{end}}</span></td>
-    <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">KEV</span>{{end}}</td>
-    <td data-l="EPSS">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
-    <td data-l="Package" class="wrap small">{{.Pkg}}{{with .PkgType}} <span class="muted">({{.}})</span>{{end}}</td>
-    <td data-l="Installed" class="small">{{.Installed}}</td>
-    <td data-l="Fixed in" class="small">{{or .Fixed "—"}}</td>
-    <td data-l="Title" class="wrap small">{{.Title}}</td>
-  </tr>{{end}}
-  </tbody>
-  </table>
-</details>
-{{end}}{{end}}
-{{end}}
-
-{{if .D.Jobs}}
-<h2>Recent jobs</h2>
-<table class="grid">
-<thead><tr><th>Job</th><th>Host</th><th>Kind</th><th>Status</th><th>Created</th><th>Took</th><th>Detail</th></tr></thead>
-<tbody>{{range .D.Jobs}}{{template "jobrow" .}}{{end}}</tbody>
-</table>
-{{end}}
-
-<section class="card">
-  <h2>Scope</h2>
-  {{if $h.Excluded}}
-  <form method="post" action="/hosts/{{$h.ID}}/include" class="inline"><button>Include in scope</button></form>
-  {{else}}
-  <form method="post" action="/hosts/{{$h.ID}}/exclude" class="inline"><button>Exclude (virtual appliance, unmanaged)</button></form>
-  {{end}}
-  {{if not $h.Present}}
-  <form method="post" action="/hosts/{{$h.ID}}/forget" class="inline" data-confirm="Remove {{$h.Name}} and its history?"><button class="danger">Remove from labrat</button></form>
-  {{end}}
-  <p class="muted small">You can also tag the guest <code>labrat-ignore</code> in Proxmox.</p>
-</section>
-{{end}}
+{{else if .D.Host.Scan}}{{if eq .D.Host.Scan.Status "ok"}}<p class="muted">Up to date.</p>{{end}}{{end}}{{end}}
 
 {{define "reviewwarn"}}The LLM review of {{.D.Host.Name}} is {{.ActiveJob.Status}} and will be cancelled.{{end}}

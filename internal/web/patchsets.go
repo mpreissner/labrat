@@ -54,6 +54,7 @@ type planSkip struct {
 
 type patchPlan struct {
 	Set      string     `json:"set"`
+	Node     string     `json:"node,omitempty"`
 	Title    string     `json:"title"`
 	PerNode  int        `json:"per_node"`
 	Count    int        `json:"count"`
@@ -73,13 +74,15 @@ func riskBand(score int) string {
 }
 
 // patchPlan works out which hosts a fleet apply of set would touch.
-func (s *Server) patchPlan(ctx context.Context, set string) (*patchPlan, error) {
+// patchPlan builds the fleet plan for set. A non-empty node limits it to
+// guests on that Proxmox node.
+func (s *Server) patchPlan(ctx context.Context, set, node string) (*patchPlan, error) {
 	hosts, err := s.Store.Hosts(ctx)
 	if err != nil {
 		return nil, err
 	}
 	sortHosts(hosts)
-	p := &patchPlan{Set: set, Title: setTitles[set], PerNode: s.Runner.PerNode(ctx), Nodes: []planNode{}, Skipped: []planSkip{}}
+	p := &patchPlan{Set: set, Node: node, Title: setTitles[set], PerNode: s.Runner.PerNode(ctx), Nodes: []planNode{}, Skipped: []planSkip{}}
 	byNode := map[string]int{}
 	skip := func(h *store.Host, reason string) {
 		p.Skipped = append(p.Skipped, planSkip{ID: h.ID, Name: h.Name, Reason: reason})
@@ -87,6 +90,9 @@ func (s *Server) patchPlan(ctx context.Context, set string) (*patchPlan, error) 
 	for _, h := range hosts {
 		if !h.InScope() {
 			continue // listed on the dashboard as out of scope already
+		}
+		if node != "" && h.Node != node {
+			continue
 		}
 		if h.Kind == "node" {
 			skip(h, "Proxmox node: apply from its host page")
@@ -245,12 +251,16 @@ func (s *Server) patchModal(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, store.ErrNotFound)
 		return
 	}
-	p, err := s.patchPlan(r.Context(), set)
+	p, err := s.patchPlan(r.Context(), set, r.URL.Query().Get("node"))
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	data := map[string]any{"Title": "Apply " + p.Title + " patches", "P": p}
+	title := "Apply " + p.Title + " patches"
+	if p.Node != "" {
+		title += " on " + p.Node
+	}
+	data := map[string]any{"Title": title, "P": p}
 	if r.Header.Get("HX-Request") == "true" {
 		s.fragment(w, http.StatusOK, "patch.html", "patchmodal", data)
 		return
@@ -299,7 +309,7 @@ func (s *Server) apiPatchPlan(w http.ResponseWriter, r *http.Request) {
 		apiError(w, store.ErrNotFound)
 		return
 	}
-	p, err := s.patchPlan(r.Context(), set)
+	p, err := s.patchPlan(r.Context(), set, r.URL.Query().Get("node"))
 	if err != nil {
 		apiError(w, err)
 		return

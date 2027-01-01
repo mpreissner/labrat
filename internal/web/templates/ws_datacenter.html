@@ -1,0 +1,91 @@
+{{define "content"}}
+<div class="titlebar">
+  <h1><svg class="ic"><use href="/static/icons.svg#datacenter"/></svg> Datacenter</h1>
+  <div class="actions">
+    <form method="post" action="/sync" class="inline"><button {{if not .PVE}}disabled title="Proxmox API not configured"{{end}}>Sync inventory</button></form>
+    <form method="post" action="/scan-all" class="inline"><button class="primary" {{if not .PVE}}disabled{{end}}>Scan all</button></form>
+  </div>
+</div>
+{{if not .PVE}}<div class="flash warn">Proxmox API is not configured. Set <code>LABRAT_PVE_URL</code>, <code>LABRAT_PVE_TOKEN_ID</code> and <code>LABRAT_PVE_TOKEN_SECRET</code> and restart.</div>{{end}}
+{{template "tabs" .}}
+
+{{if eq .Tab "summary"}}
+<section class="tiles">
+  <div class="tile"><b>{{.T.InScope}}</b><span>hosts in scope</span></div>
+  <div class="tile"><b>{{.T.Updates}}</b><span>pending updates</span></div>
+  <div class="tile"><b>{{.T.Fixable}}</b><span>vulns fixable</span></div>
+  <div class="tile {{if .T.KEV}}hot{{end}}"><b>{{.T.KEV}}</b><span>known exploited</span></div>
+  <div class="tile {{if .T.High}}warm{{end}}"><b>{{.T.High}}</b><span>high patch risk</span></div>
+  <div class="tile"><b>{{.T.Reboot}}</b><span>need reboot</span></div>
+  <div class="tile {{if .T.Failed}}warm{{end}}"><b>{{.T.Failed}}</b><span>failed services</span></div>
+  <div class="tile"><b>{{.T.Unscanned}}</b><span>not scanned</span></div>
+</section>
+{{if .Hosts}}
+<div class="patchbar">
+  <button class="danger" hx-get="/patch/security" hx-target="#patchdialog" hx-swap="innerHTML">Apply Security Patches</button>
+  <button hx-get="/patch/feature" hx-target="#patchdialog" hx-swap="innerHTML">Apply Feature Patches</button>
+  <button hx-get="/patch/all" hx-target="#patchdialog" hx-swap="innerHTML">Apply All Patches</button>
+</div>
+{{end}}
+{{template "active" .}}
+
+{{else if eq .Tab "hosts"}}
+{{if .Hosts}}{{template "hoststable" .Hosts}}
+{{else}}
+<p class="muted">No hosts in scope. {{if .PVE}}Click <b>Sync inventory</b> to pull guests and nodes from Proxmox.{{end}}</p>
+{{end}}
+{{if .Other}}
+<details class="card">
+  <summary>Out of scope ({{len .Other}})</summary>
+  <p class="muted">Excluded in labrat, tagged <code>labrat-ignore</code> in Proxmox, or no longer in the inventory.</p>
+  <ul class="plain">
+  {{range .Other}}<li><a href="{{hostURL .ID}}">{{.Name}}</a> <span class="muted">{{.ID}} ·
+    {{if not .Present}}gone from Proxmox{{else if .Excluded}}excluded{{else}}tagged labrat-ignore{{end}}</span></li>{{end}}
+  </ul>
+</details>
+{{end}}
+
+{{else if eq .Tab "vulns"}}
+{{if .Roll}}
+{{with .RollMore}}<p class="muted">Showing the 500 most urgent; {{.}} more not shown. Open a host for its full list.</p>{{end}}
+<table class="grid">
+<thead><tr><th>ID</th><th>Score</th><th>KEV</th><th>EPSS</th><th>Hosts</th><th>Fix</th><th>Summary</th></tr></thead>
+<tbody>
+{{range .Roll}}<tr>
+  <td data-l="ID"><a href="{{.URL}}" rel="noopener noreferrer" target="_blank">{{.ID}}</a>{{if .CVEs}}<div class="muted small">{{join .CVEs " "}}</div>{{end}}</td>
+  <td data-l="Score">{{if .CVSSScore}}<span class="badge sev-{{sev .CVSSScore}}">{{f1 .CVSSScore}}</span>{{else}}{{or .Severity "—"}}{{end}}</td>
+  <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">KEV</span>{{end}}</td>
+  <td data-l="EPSS">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
+  <td data-l="Hosts" class="wrap small">{{range $i, $h := .Hosts}}{{if $i}}, {{end}}<a href="{{hostURL $h.ID}}?tab=vulns">{{$h.Name}}</a>{{end}}</td>
+  <td data-l="Fix">{{if eq .Fixed (len .Hosts)}}<span class="badge st-ok">update fixes</span>{{else if .Fixed}}<span class="badge st-degraded">{{.Fixed}} of {{len .Hosts}}</span>{{else}}<span class="badge st-degraded">open</span>{{end}}</td>
+  <td data-l="Summary" class="wrap small">{{.Summary}}<div class="muted">{{join .Packages ", "}}</div></td>
+</tr>{{end}}
+</tbody>
+</table>
+{{else}}<p class="muted">No known vulnerabilities on scanned hosts.</p>{{end}}
+
+{{else if eq .Tab "tasks"}}
+<div class="chips">
+  <a href="?tab=tasks{{with .FKind}}&amp;kind={{.}}{{end}}" {{if not .FStatus}}class="on"{{end}}>any status</a>
+  {{range .Statuses}}<a href="?tab=tasks&amp;status={{.}}{{with $.FKind}}&amp;kind={{.}}{{end}}" {{if eq . $.FStatus}}class="on"{{end}}>{{.}}</a>{{end}}
+</div>
+<div class="chips">
+  <a href="?tab=tasks{{with .FStatus}}&amp;status={{.}}{{end}}" {{if not .FKind}}class="on"{{end}}>any kind</a>
+  {{range .Kinds}}<a href="?tab=tasks&amp;kind={{.}}{{with $.FStatus}}&amp;status={{.}}{{end}}" {{if eq . $.FKind}}class="on"{{end}}>{{.}}</a>{{end}}
+</div>
+{{template "jobstable" .Jobs}}
+{{end}}
+{{end}}
+
+{{define "active"}}
+<div id="active" hx-get="/fragments/active" hx-trigger="every 4s" hx-target="this" hx-swap="outerHTML">
+{{if .Active}}
+<section class="card">
+  <h2>Running now</h2>
+  <ul class="plain">
+  {{range .Active}}<li>{{template "status" .Status}} <a href="/jobs/{{.ID}}">#{{.ID}} {{.Kind}}</a>{{with optsummary .Options}} <span class="muted">({{.}})</span>{{end}} on <a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a>{{with index $.Waiting .ID}} <span class="muted">· waiting for {{.}}</span>{{end}} <span class="muted">{{ago .CreatedAt}}</span></li>{{end}}
+  </ul>
+</section>
+{{end}}
+</div>
+{{end}}

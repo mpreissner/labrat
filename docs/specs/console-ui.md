@@ -338,3 +338,10 @@ forward, the narrow layout, and dark mode.
    and the Datacenter tab would duplicate it.
 3. **Task pane: 50 recent jobs** (recommended) **or only the last 24 h**. The
    full history stays on the Datacenter Tasks tab either way.
+
+## Implementation notes
+
+- `token.html` renders inside the console, so the boosted settings POST that issues an API token shows it in the workspace. The password form stays unboosted because it can redirect to the login page.
+- The version moved from the fixed footer to the brand tooltip and the Settings heading, so it no longer overlaps the task pane.
+- A host's Updates tab shows the apply form only when the last scan found updates.
+- Loading a page expands the tree to the selected row and scrolls it into view.

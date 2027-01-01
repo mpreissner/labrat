@@ -1,5 +1,5 @@
 {{define "content"}}
-<h1>Settings</h1>
+<h1><svg class="ic"><use href="/static/icons.svg#gear"/></svg> Settings <span class="muted small">labrat {{.Version}}</span></h1>
 
 <section class="card">
   <h2>Proxmox</h2>
@@ -53,7 +53,7 @@
     <label class="check"><input type="checkbox" name="auto" value="1" {{if .Auto}}checked{{end}}> review automatically after each scan with pending updates</label>
     <button class="primary">Save</button>
   </form>
-  <form method="post" action="/settings/llm-cache" class="row" data-confirm="Clear all cached LLM evaluations? Hosts are re-evaluated on their next review.">
+  <form method="post" action="/settings/llm-cache" class="row" hx-confirm="Clear all cached LLM evaluations? Hosts are re-evaluated on their next review.">
     <span class="muted">{{.EvalCount}} cached update evaluations</span>
     <button {{if not .EvalCount}}disabled{{end}}>Clear cache</button>
   </form>
@@ -96,13 +96,13 @@
 <section class="card">
   <h2>API token</h2>
   <p>{{if .TokenSet}}A token is set.{{else}}No token. The JSON API under <code>/api/v1</code> also accepts a signed-in browser session.{{end}}</p>
-  <form method="post" action="/settings/token" class="inline" {{if .TokenSet}}data-confirm="Replace the existing token?"{{end}}><button>{{if .TokenSet}}Regenerate{{else}}Generate{{end}} token</button></form>
+  <form method="post" action="/settings/token" class="inline" {{if .TokenSet}}hx-confirm="Replace the existing token?"{{end}}><button>{{if .TokenSet}}Regenerate{{else}}Generate{{end}} token</button></form>
   {{if .TokenSet}}<form method="post" action="/settings/token" class="inline"><input type="hidden" name="revoke" value="1"><button class="danger">Revoke</button></form>{{end}}
 </section>
 
 <section class="card">
   <h2>Admin password</h2>
-  <form method="post" action="/settings/password" class="stack">
+  <form method="post" action="/settings/password" class="stack" hx-boost="false">
     <label>Current<input type="password" name="current" autocomplete="current-password" required></label>
     <label>New (10+ characters)<input type="password" name="new" autocomplete="new-password" minlength="10" required></label>
     <label>Repeat new<input type="password" name="confirm" autocomplete="new-password" minlength="10" required></label>

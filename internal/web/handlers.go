@@ -408,6 +408,7 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"Title": h.Name, "D": d, "Tabs": tabs, "Tab": sel, "Guests": guests, "Roll": roll, "NodeX": nodeX,
 		"Busy": busy && !reviewing, "Reviewing": reviewing, "ActiveJob": active, "LLM": s.llmEnabled(ctx),
+		"SelfHost": s.Runner.IsSelfHost(id), "SelfLimits": selfLimits,
 		"Sets": map[string]int{
 			store.SetAll:      len(d.Updates),
 			store.SetSecurity: len(store.FilterSet(d.Updates, store.SetSecurity)),
@@ -431,6 +432,10 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	}
 	s.render(w, r, "ws_host.html", data)
 }
+
+// selfLimits is the tooltip of the "labrat runs here" badge.
+const selfLimits = "labrat runs on this host, so it applies updates here without rebooting and without restarting services, " +
+	"never rolls it back, and never updates, removes or bumps its own container"
 
 // labratSnapshots lists the guest's labrat snapshots, newest first.
 func (s *Server) labratSnapshots(ctx context.Context, h *store.Host) ([]pve.Snapshot, string) {
@@ -496,7 +501,7 @@ func (s *Server) containerPage(w http.ResponseWriter, r *http.Request) {
 	var c *containerView
 	for i := range cs {
 		if cs[i].ID == r.PathValue("cid") {
-			v := viewContainer(cs[i], s.Store.ContainerExcluded(ctx, id, cs[i].Name))
+			v := viewContainer(cs[i], s.Store.ContainerExcluded(ctx, id, cs[i].Name), s.Runner.IsSelfContainer(cs[i]))
 			c = &v
 		}
 	}
@@ -709,6 +714,13 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		"OwnNS":      s.Store.Setting(ctx, patch.SettingOwnNamespaces),
 	}
 	data["CExcl"], _ = s.Store.AllContainerExclusions(ctx)
+	self := s.Runner.Self()
+	data["Self"], data["SelfName"] = self, self.HostID
+	if h, err := s.Store.Host(ctx, self.HostID); self.HostID != "" && err == nil {
+		data["SelfName"] = h.Name
+	}
+	data["SelfOverride"] = s.Store.Setting(ctx, patch.SettingSelfOverride)
+	data["SelfHosts"] = s.selfChoices(ctx)
 	if data["Keep"] == "" {
 		data["Keep"] = "2"
 	}
@@ -723,6 +735,22 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.render(w, r, "settings.html", data)
+}
+
+// selfChoices lists the guests the "labrat runs on" picker offers.
+func (s *Server) selfChoices(ctx context.Context) []*store.Host {
+	hosts, err := s.Store.Hosts(ctx)
+	if err != nil {
+		return nil
+	}
+	sortHosts(hosts)
+	var out []*store.Host
+	for _, h := range hosts {
+		if h.Kind != "node" && h.Present {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 // nodeCount is the number of PVE nodes with guests in scope.
@@ -835,6 +863,19 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				ns := containers.ParseNamespaces(r.FormValue("own_namespaces"))
 				err = set(patch.SettingOwnNamespaces, strings.Join(ns, "\n"))
+			}
+		}
+	case "self":
+		id := strings.TrimSpace(r.FormValue("self_host"))
+		if id != "" {
+			if h, e := s.Store.Host(ctx, id); e != nil || h.Kind == "node" {
+				err = errors.New("pick a guest labrat runs on, or detect")
+			}
+		}
+		if err == nil {
+			if err = set(patch.SettingSelfOverride, id); err == nil {
+				s.Runner.DetectSelf(ctx)
+				msg = "labrat's host saved"
 			}
 		}
 	case "container-include":

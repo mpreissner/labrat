@@ -71,12 +71,12 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 	for _, im := range cr.Images {
 		imgs[im.ID] = im
 		meta = append(meta, store.ContainerImage{ID: im.ID, RepoTags: im.RepoTags, RepoDigests: im.RepoDigests, Platform: im.Platform,
-			Created: im.Created, BaseName: im.BaseName, BaseDigest: im.BaseDigest, Source: im.Source})
+			Created: im.Created, BaseName: im.BaseName, BaseDigest: im.BaseDigest, Source: im.Source, Title: im.Title, Runtime: im.Runtime})
 	}
 	for _, c := range cr.Containers {
 		if _, ok := imgs[c.ImageID]; !ok { // image vanished between the two docker calls
-			imgs[c.ImageID] = collect.Image{ID: c.ImageID}
-			meta = append(meta, store.ContainerImage{ID: c.ImageID})
+			imgs[c.ImageID] = collect.Image{ID: c.ImageID, Runtime: c.Runtime}
+			meta = append(meta, store.ContainerImage{ID: c.ImageID, Runtime: c.Runtime})
 		}
 	}
 	if err := r.Store.PutImages(ctx, meta); err != nil {
@@ -116,6 +116,7 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 			UpdateStatus: res[0], RemoteDigest: res[1], UpdateDetail: res[2], Escape: c.Escape,
 			UpdateClass: class, ClassReason: reason, ComposeDir: c.ComposeDir, ComposeFiles: c.ComposeFiles,
 			ComposeMissing: c.ComposeMissing, OptOut: strings.EqualFold(strings.TrimSpace(c.UpdateLabel), "false"), BaseMoved: moved,
+			Runtime: c.Runtime, SystemdUnit: c.SystemdUnit, AutoUpdate: c.AutoUpdate,
 		})
 	}
 	warnings = append(warnings, r.tagCandidates(ctx, t, rows)...)
@@ -130,11 +131,16 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 		return warnings
 	}
 
-	// SBOMs are built on the host, which has the image layers.
+	// SBOMs are built on the host, which has the image layers, by the
+	// runtime that holds them (docker first when both have the image).
 	ids := make([]string, 0, len(imgs))
+	runtimeOf := map[string]string{}
 	for _, c := range cr.Containers {
 		if !contains(ids, c.ImageID) {
 			ids = append(ids, c.ImageID)
+		}
+		if runtimeOf[c.ImageID] != collect.RuntimeDocker {
+			runtimeOf[c.ImageID] = c.Runtime
 		}
 	}
 	trivyImage := r.TrivyImage(ctx)
@@ -151,7 +157,7 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 		if ctx.Err() != nil {
 			break
 		}
-		if err := r.buildSBOM(ctx, jobID, t, trivyImage, id, imageName(imgs[id], cr.Containers)); err != nil {
+		if err := r.buildSBOM(ctx, jobID, t, runtimeOf[id], trivyImage, id, imageName(imgs[id], cr.Containers)); err != nil {
 			failed++
 			_ = r.Store.SetImageSBOMError(context.WithoutCancel(ctx), id, err.Error())
 			warnings = append(warnings, fmt.Sprintf("containers: SBOM for %s failed: %s", imageName(imgs[id], cr.Containers), tail(err.Error(), 300)))
@@ -198,8 +204,8 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 	return warnings
 }
 
-func (r *Runner) buildSBOM(ctx context.Context, jobID int64, t remote.Target, trivyImage, id, name string) error {
-	script, err := containers.SBOMScript(trivyImage, id)
+func (r *Runner) buildSBOM(ctx context.Context, jobID int64, t remote.Target, runtime, trivyImage, id, name string) error {
+	script, err := containers.SBOMScript(runtime, trivyImage, id)
 	if err != nil {
 		return err
 	}
@@ -216,6 +222,10 @@ func (r *Runner) buildSBOM(ctx context.Context, jobID int64, t remote.Target, tr
 			msg = fmt.Sprintf("exit %d", res.Exit)
 		}
 		return fmt.Errorf("%s", msg)
+	}
+	if change := containers.SBOMHostChange(res.Stdout); change != "" {
+		// The only host change an SBOM job makes (podman.socket).
+		r.logf(ctx, jobID, "host change: %s", change)
 	}
 	gz, note, err := containers.ParseSBOMOutput(res.Stdout)
 	if err != nil {

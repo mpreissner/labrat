@@ -147,6 +147,8 @@ type Runner struct {
 	// ScanInterval is the scheduled rescan period; the patch modal warns
 	// about scans older than it. Zero disables the warning.
 	ScanInterval time.Duration
+
+	selfS selfState // where labrat itself runs
 }
 
 // New creates a runner; call Start to launch workers.
@@ -246,6 +248,9 @@ func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options)
 	case KindRollback:
 		if h.Kind == "node" {
 			return 0, errors.New("proxmox nodes cannot be rolled back")
+		}
+		if r.IsSelfHost(h.ID) {
+			return 0, errors.New(SelfRollbackReason)
 		}
 	case KindContainerUpdate, KindContainerRemove:
 		if !h.InScope() {
@@ -651,6 +656,7 @@ func (r *Runner) scanInto(ctx context.Context, jobID, scanID int64, h *store.Hos
 	if err := r.Store.FinishScan(ctx, sr); err != nil {
 		return nil, err
 	}
+	r.DetectSelf(ctx)
 	r.refreshExposure(ctx, jobID, scanID, cr)
 	r.logf(ctx, jobID, "risk %d (%s); %d vulns fixed by updates (%d KEV, max CVSS %.1f), %d still open",
 		sr.RiskScore, sr.RiskBand, sr.VulnFixable, sr.VulnKEV, sr.MaxCVSS, sr.VulnOpen)
@@ -711,11 +717,20 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 			steps = [][]string{rest, agent}
 		}
 	}
+	self := r.IsSelfHost(h.ID)
 	scripts := make([]string, len(steps))
 	for i, pk := range steps {
-		if scripts[i], err = collect.ApplyScript(t.Windows, pk); err != nil {
+		if self && !t.Windows {
+			scripts[i], err = collect.SelfApplyScript(pk)
+		} else {
+			scripts[i], err = collect.ApplyScript(t.Windows, pk)
+		}
+		if err != nil {
 			return err
 		}
+	}
+	if self {
+		r.logf(ctx, j.ID, "labrat's own host: needrestart will restart no services and labrat will not reboot it")
 	}
 
 	if err := r.snapshot(ctx, j, h, opts, "pre-patch"); err != nil {
@@ -752,6 +767,11 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 		out.WriteString(res.Stdout)
 	}
 	res := &remote.Result{Stdout: out.String()}
+	if self {
+		if svcs := collect.WouldRestart(res.Stdout); len(svcs) > 0 {
+			r.logf(ctx, j.ID, "needrestart would have restarted: %s (restart them, or reboot, when convenient)", strings.Join(svcs, ", "))
+		}
+	}
 
 	// Reboot.
 	needReboot := opts.Reboot == RebootAlways
@@ -763,7 +783,9 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 		}
 	}
 	if needReboot {
-		if h.Kind == "node" {
+		if self {
+			r.logf(ctx, j.ID, "reboot required: reboot labrat's host (%s) manually", hostLabel(h))
+		} else if h.Kind == "node" {
 			r.logf(ctx, j.ID, "reboot required: reboot node %s manually after migrating guests", h.Name)
 		} else if err := r.reboot(ctx, j.ID, h); err != nil {
 			return degraded("updates applied but reboot failed: %v%s", err, r.rollbackHint(ctx, j.ID))
@@ -942,7 +964,7 @@ var agentWait, agentRetry = 3 * time.Minute, 5 * time.Second
 
 func (r *Runner) rollbackHint(ctx context.Context, jobID int64) string {
 	j, err := r.Store.Job(ctx, jobID)
-	if err != nil || j.Snapshot == "" {
+	if err != nil || j.Snapshot == "" || r.IsSelfHost(j.HostID) {
 		return ""
 	}
 	return " (snapshot " + j.Snapshot + " is available for rollback)"
@@ -996,6 +1018,9 @@ func (r *Runner) pruneSnapshots(ctx context.Context, jobID int64, h *store.Host,
 }
 
 func (r *Runner) reboot(ctx context.Context, jobID int64, h *store.Host) error {
+	if r.IsSelfHost(h.ID) {
+		return errors.New(SelfRebootReason)
+	}
 	r.logf(ctx, jobID, "rebooting guest")
 	rctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
@@ -1044,6 +1069,9 @@ func (r *Runner) waitUp(ctx context.Context, jobID int64, h *store.Host) error {
 func (r *Runner) rollback(ctx context.Context, j *store.Job, h *store.Host, opts Options) error {
 	if h.Kind == "node" {
 		return errors.New("proxmox nodes cannot be rolled back")
+	}
+	if r.IsSelfHost(h.ID) {
+		return errors.New(SelfRollbackReason)
 	}
 	if r.PVE == nil {
 		return errors.New("proxmox API is not configured")

@@ -24,26 +24,71 @@ var (
 func ValidTrivyImage(s string) bool { return reTrivyImage.MatchString(s) && len(s) < 256 }
 
 // SBOMScript returns a script that builds a CycloneDX SBOM for one image on
-// a Docker host. Trivy needs no vulnerability database for this. When the
-// image holds jars, trivy insists on downloading its ~1 GB Java DB unless
-// the jars are skipped, so the script retries without them.
-func SBOMScript(trivyImage, imageID string) (string, error) {
+// a Docker or podman host. Trivy needs no vulnerability database for this.
+// When the image holds jars, trivy insists on downloading its ~1 GB Java DB
+// unless the jars are skipped, so the script retries without them.
+//
+// On podman, trivy talks to podman.socket through the Docker API. When the
+// unit is installed but not running the script enables it, once, and says
+// so in a host_change section. Without the unit it saves the image to an
+// archive in /var/tmp and scans that instead.
+func SBOMScript(runtime, trivyImage, imageID string) (string, error) {
 	if !reImageID.MatchString(imageID) {
 		return "", errors.New("bad image id")
 	}
 	if !ValidTrivyImage(trivyImage) {
 		return "", errors.New("bad trivy image")
 	}
-	return `set -u
+	head := `set -u
 IMG='` + imageID + `'
 TRIVY='` + trivyImage + `'
-out=$(mktemp) err=$(mktemp)
-trap 'rm -f "$out" "$err"' EXIT
-sbom() {
+out=$(mktemp) err=$(mktemp) tmp=
+trap 'rm -f "$out" "$err"; [ -z "$tmp" ] || rm -rf "$tmp"' EXIT
+`
+	var setup string
+	switch runtime {
+	case "", collect.RuntimeDocker:
+		setup = `sbom() {
   docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro "$TRIVY" image \
     --quiet --format cyclonedx --skip-java-db-update --image-src docker "$@" "$IMG" >"$out" 2>"$err"
 }
-echo '@@SECTION note'
+`
+	case collect.RuntimePodman:
+		setup = `SOCK=/run/podman/podman.sock
+if [ ! -S "$SOCK" ] && command -v systemctl >/dev/null 2>&1 && systemctl cat podman.socket >/dev/null 2>&1; then
+  if systemctl enable --now podman.socket >/dev/null 2>"$err"; then
+    echo '@@SECTION host_change'
+    echo '` + HostChangePodmanSocket + `'
+    i=0
+    while [ ! -S "$SOCK" ] && [ "$i" -lt 10 ]; do sleep 1; i=$((i+1)); done
+  fi
+fi
+if [ -S "$SOCK" ]; then
+  sbom() {
+    podman run --rm -v "$SOCK":/var/run/docker.sock:ro "$TRIVY" image \
+      --quiet --format cyclonedx --skip-java-db-update --image-src docker "$@" "$IMG" >"$out" 2>"$err"
+  }
+else
+  # No podman.socket: scan a saved copy of the image.
+  size=$(podman image inspect --format '{{.Size}}' "$IMG" 2>"$err") || { tail -n 20 "$err" >&2; exit 3; }
+  free=$(df -Pk /var/tmp | awk 'NR==2 {print $4}')
+  need=$(( size / 1024 * 11 / 10 ))
+  if [ "$need" -gt "${free:-0}" ]; then
+    echo "podman.socket is not available and /var/tmp has $((free / 1024)) MiB free; saving the image needs $((need / 1024)) MiB" >&2
+    exit 3
+  fi
+  tmp=$(mktemp -d /var/tmp/labrat-sbom.XXXXXX)
+  podman image save --format docker-archive -o "$tmp/img.tar" "$IMG" >/dev/null 2>"$err" || { tail -n 20 "$err" >&2; exit 3; }
+  sbom() {
+    podman run --rm --network none -v "$tmp":/in:ro "$TRIVY" image \
+      --quiet --format cyclonedx --skip-java-db-update "$@" --input /in/img.tar >"$out" 2>"$err"
+  }
+fi
+`
+	default:
+		return "", errors.New("unknown container runtime")
+	}
+	return head + setup + `echo '@@SECTION note'
 if ! sbom; then
   if grep -q 'cannot skip downloading Java DB' "$err"; then
     echo '` + NoteJavaSkipped + `'
@@ -66,6 +111,16 @@ else
 fi
 echo '@@SECTION end'
 `, nil
+}
+
+// HostChangePodmanSocket is what the podman SBOM script reports when it
+// enabled podman.socket.
+const HostChangePodmanSocket = "enabled podman.socket"
+
+// SBOMHostChange returns what the SBOM script changed on the host, if anything.
+func SBOMHostChange(out string) string {
+	secs, _ := collect.Sections(out)
+	return strings.TrimSpace(strings.Join(secs["host_change"], " "))
 }
 
 // ParseSBOMOutput decodes the script's output into a gzipped SBOM and a note.

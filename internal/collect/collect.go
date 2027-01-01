@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 //go:embed scripts/scan.sh
@@ -137,6 +138,39 @@ func ApplyScript(windows bool, packages []string) (string, error) {
 	return strings.Replace(detachSH, applyMarker, body, 1), nil
 }
 
+// SelfApplyScript is ApplyScript for the host labrat runs on: needrestart
+// restarts no services, and the script lists the ones it would have
+// restarted as "labrat: would restart <unit>" lines.
+func SelfApplyScript(packages []string) (string, error) {
+	args, err := PackageArgs(false, packages)
+	if err != nil {
+		return "", err
+	}
+	body := strings.Replace(applySH, packagesMarker, "LABRAT_PACKAGES='"+strings.Join(args, " ")+"'\n", 1)
+	body = strings.Replace(body, "NEEDRESTART_MODE=a ", "NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 ", 1)
+	body = strings.Replace(body, applyFinished, selfRestartList+applyFinished, 1)
+	return strings.Replace(detachSH, applyMarker, body, 1), nil
+}
+
+const applyFinished = `echo "labrat: apply finished"`
+
+// selfRestartList prints the services needrestart would restart.
+const selfRestartList = `if command -v needrestart >/dev/null 2>&1; then
+  needrestart -b -r l 2>/dev/null | sed -n 's/^NEEDRESTART-SVC: */labrat: would restart /p' || true
+fi
+`
+
+// WouldRestart returns the services a SelfApplyScript run reported.
+func WouldRestart(out string) []string {
+	var svcs []string
+	for _, l := range strings.Split(out, "\n") {
+		if s, ok := strings.CutPrefix(strings.TrimSpace(l), "labrat: would restart "); ok && s != "" {
+			svcs = append(svcs, s)
+		}
+	}
+	return svcs
+}
+
 // WaitScript waits up to ten minutes for a running package manager to exit,
 // and exits non-zero if one is still running.
 func WaitScript() string { return waitSH }
@@ -209,7 +243,13 @@ type Result struct {
 	ContainerError string
 }
 
-// Container is one container on a Docker host.
+// Container runtimes.
+const (
+	RuntimeDocker = "docker"
+	RuntimePodman = "podman"
+)
+
+// Container is one container on a Docker or podman host.
 type Container struct {
 	ID       string
 	Name     string
@@ -229,6 +269,12 @@ type Container struct {
 	ComposeMissing bool
 	// UpdateLabel is the labrat.update label: "false" opts out.
 	UpdateLabel string
+	// Runtime is the engine that runs it: docker or podman.
+	Runtime string
+	// SystemdUnit is the PODMAN_SYSTEMD_UNIT label a quadlet sets.
+	SystemdUnit string
+	// AutoUpdate is podman's io.containers.autoupdate label.
+	AutoUpdate string
 }
 
 // Image is one image used by a container.
@@ -244,6 +290,10 @@ type Image struct {
 	// Source is the org.opencontainers.image.source label: where the
 	// image is built from, used to link its release notes.
 	Source string
+	// Title is the org.opencontainers.image.title label.
+	Title string
+	// Runtime is the engine that reported it: docker or podman.
+	Runtime string
 }
 
 func (r *Result) OSID() string        { return r.OS["ID"] }
@@ -441,16 +491,33 @@ func Parse(out string) *Result {
 func ParseContainers(lines []string) ([]Container, string) {
 	var out []Container
 	var errs []string
+	rt := RuntimeDocker
 	for _, l := range lines {
+		if r, ok := runtimeMarker(l); ok {
+			rt = r
+			continue
+		}
 		if e, ok := strings.CutPrefix(l, "@@ERR "); ok {
 			errs = append(errs, strings.TrimSpace(e))
 			continue
 		}
 		f := strings.Split(strings.TrimRight(l, "\r"), "\t")
-		if len(f) < 5 || !strings.HasPrefix(f[3], "sha256:") {
+		if len(f) < 5 {
 			continue
 		}
-		for len(f) < 15 {
+		f[3] = normImageID(f[3])
+		if !strings.HasPrefix(f[3], "sha256:") {
+			continue
+		}
+		// 17 template fields, then the compose-files check. Output from
+		// the 0.1.0 collector has 15 template fields.
+		missing := ""
+		if len(f) >= 18 {
+			missing = f[17]
+		} else if len(f) == 16 {
+			missing, f = f[15], f[:15]
+		}
+		for len(f) < 17 {
 			f = append(f, "")
 		}
 		for i := range f {
@@ -463,7 +530,10 @@ func ParseContainers(lines []string) ([]Container, string) {
 			State: f[4], Project: f[5], Service: f[6],
 			Escape:     escapeFlags(f[7], f[8], f[9], f[10], f[11]),
 			ComposeDir: f[12], ComposeFiles: splitComma(f[13]), UpdateLabel: strings.TrimSpace(f[14]),
-			ComposeMissing: len(f) > 15 && strings.TrimSpace(f[15]) == "0",
+			SystemdUnit:    strings.TrimSpace(f[15]),
+			AutoUpdate:     strings.TrimSpace(f[16]),
+			ComposeMissing: strings.TrimSpace(missing) == "0",
+			Runtime:        rt,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -485,7 +555,7 @@ func escapeFlags(privileged, pidMode, netMode, capAdd, mounts string) []string {
 		out = append(out, "net-host")
 	}
 	for _, m := range strings.Fields(mounts) {
-		if strings.HasSuffix(m, "/docker.sock") {
+		if strings.HasSuffix(m, "/docker.sock") || strings.HasSuffix(m, "/podman.sock") {
 			out = append(out, "docker-sock")
 			break
 		}
@@ -517,12 +587,21 @@ func IdentityUIDMap(lines []string) bool {
 // ParseImages parses the tab-separated `docker image inspect` lines.
 func ParseImages(lines []string) []Image {
 	var out []Image
+	rt := RuntimeDocker
 	for _, l := range lines {
-		f := strings.Split(strings.TrimRight(l, "\r"), "\t")
-		if len(f) < 3 || !strings.HasPrefix(f[0], "sha256:") {
+		if r, ok := runtimeMarker(l); ok {
+			rt = r
 			continue
 		}
-		im := Image{ID: f[0]}
+		f := strings.Split(strings.TrimRight(l, "\r"), "\t")
+		if len(f) < 3 {
+			continue
+		}
+		f[0] = normImageID(f[0])
+		if !strings.HasPrefix(f[0], "sha256:") {
+			continue
+		}
+		im := Image{ID: f[0], Runtime: rt}
 		_ = json.Unmarshal([]byte(f[1]), &im.RepoTags)
 		_ = json.Unmarshal([]byte(f[2]), &im.RepoDigests)
 		for len(f) < 6 {
@@ -533,7 +612,7 @@ func ParseImages(lines []string) []Image {
 				f[i] = ""
 			}
 		}
-		im.Platform, im.Created = f[3], f[4]
+		im.Platform, im.Created = f[3], normCreated(f[4])
 		// Field 6 is the image config as JSON, a struct or (containerd
 		// image store) a map: either way its labels are under "Labels".
 		var cfg struct {
@@ -543,10 +622,51 @@ func ParseImages(lines []string) []Image {
 			im.BaseName = cfg.Labels["org.opencontainers.image.base.name"]
 			im.BaseDigest = cfg.Labels["org.opencontainers.image.base.digest"]
 			im.Source = cfg.Labels["org.opencontainers.image.source"]
+			im.Title = cfg.Labels["org.opencontainers.image.title"]
 		}
 		out = append(out, im)
 	}
 	return out
+}
+
+// runtimeMarker reads an "@@RUNTIME docker|podman" line.
+func runtimeMarker(l string) (string, bool) {
+	r, ok := strings.CutPrefix(strings.TrimSpace(l), "@@RUNTIME ")
+	if !ok {
+		return "", false
+	}
+	if strings.TrimSpace(r) == RuntimePodman {
+		return RuntimePodman, true
+	}
+	return RuntimeDocker, true
+}
+
+// normImageID gives podman's bare image IDs docker's sha256: prefix.
+func normImageID(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) == 64 && isHex(s) {
+		return "sha256:" + s
+	}
+	return s
+}
+
+func isHex(s string) bool {
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// normCreated turns podman's Go time format
+// ("2027-01-01 18:35:51.345774319 +0000 UTC") into RFC 3339.
+func normCreated(s string) string {
+	s = strings.TrimSpace(s)
+	if t, err := time.Parse("2006-01-02 15:04:05.999999999 -0700 MST", s); err == nil {
+		return t.Format(time.RFC3339Nano)
+	}
+	return s
 }
 
 func splitComma(s string) []string {

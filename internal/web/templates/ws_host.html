@@ -1,7 +1,7 @@
 {{define "content"}}
 {{$h := .D.Host}}{{$s := $h.Scan}}
 <div class="titlebar">
-  <h1><svg class="ic"><use href="/static/icons.svg#{{$h.Kind}}"/></svg> {{$h.Name}} <span class="muted small">{{$h.ID}}{{with $h.Node}}{{if ne . $h.Name}} · {{.}}{{end}}{{end}}</span></h1>
+  <h1><svg class="ic"><use href="/static/icons.svg#{{$h.Kind}}"/></svg> {{$h.Name}} <span class="muted small">{{$h.ID}}{{with $h.Node}}{{if ne . $h.Name}} · {{.}}{{end}}{{end}}</span>{{if .SelfHost}} <span class="badge b-medium" title="{{.SelfLimits}}">labrat runs here</span>{{end}}</h1>
   <div class="actions">
     {{if .LLM}}{{if $s}}<form method="post" action="/hosts/{{$h.ID}}/review" class="inline"><button {{if or .Busy .Reviewing}}disabled{{end}}>LLM review</button></form>{{end}}{{end}}
     {{if eq $h.Kind "node"}}{{if .Guests}}
@@ -119,6 +119,12 @@
       <p class="warnline">Proxmox nodes cannot be snapshotted and are never rebooted by labrat. Migrate or stop guests first if a kernel or QEMU update is pending.</p>
       <label>Type the node name <code>{{$h.Name}}</code> to confirm<input name="confirm_name" autocomplete="off" required></label>
       <input type="hidden" name="reboot" value="never">
+    {{else if .SelfHost}}
+      <p>labrat takes snapshot <code>labrat-&lt;timestamp&gt;</code> first, applies the selected updates, then checks services against the pre-patch baseline.</p>
+      <p class="warnline">labrat runs on this host: it will not reboot it or let needrestart restart services, and the job lists what needs a restart. Reboot it yourself when convenient.</p>
+      <input type="hidden" name="reboot" value="never">
+      <label class="check"><input type="checkbox" name="no_snapshot" value="1"> skip the snapshot</label>
+      <label class="check"><input type="checkbox" name="ack_no_snapshot" value="1"> I accept that skipping the snapshot leaves no restore point</label>
     {{else}}
       <p>labrat takes snapshot <code>labrat-&lt;timestamp&gt;</code> first, applies the selected updates, then checks services against the pre-patch baseline.</p>
       <label>Reboot
@@ -182,12 +188,13 @@
 </section>
 {{end}}
 <table class="grid">
-<thead><tr>{{if $cs.Removable}}<th></th>{{end}}<th>Container</th><th>Image</th><th>State</th><th>Image update</th><th>Update</th><th>CVEs</th></tr></thead>
+<thead><tr>{{if $cs.Removable}}<th></th>{{end}}<th>Container</th><th>Image</th><th>Runtime</th><th>State</th><th>Image update</th><th>Update</th><th>CVEs</th></tr></thead>
 <tbody>
 {{range .D.CViews}}<tr>
   {{if $cs.Removable}}<td>{{if .Removable}}<input type="checkbox" name="cid" value="{{.ID}}" form="rmleft" aria-label="Remove {{.Name}}">{{end}}</td>{{end}}
-  <td data-l="Container"><a href="/hosts/{{$.D.Host.ID}}/containers/{{.ID}}">{{.Name}}</a>{{if .Project}}<div class="muted small">{{.Project}}{{with .Service}} / {{.}}{{end}}</div>{{end}}{{with .Orphan}}<div><span class="badge st-degraded" title="{{.}}">leftover?</span></div>{{end}}</td>
+  <td data-l="Container"><a href="/hosts/{{$.D.Host.ID}}/containers/{{.ID}}">{{.Name}}</a>{{if .Project}}<div class="muted small">{{.Project}}{{with .Service}} / {{.}}{{end}}</div>{{end}}{{with .Orphan}}<div><span class="badge st-degraded" title="{{.}}">leftover?</span></div>{{end}}{{if .Self}} <span class="badge b-medium" title="labrat's own container: never updated or removed here">labrat</span>{{end}}</td>
   <td data-l="Image" class="wrap small">{{.ImageRef}}{{with .ImageOS}}<div class="muted">{{.}}</div>{{end}}</td>
+  <td data-l="Runtime" class="small">{{or .Runtime "docker"}}{{with .SystemdUnit}}<div class="muted">{{.}}</div>{{end}}</td>
   <td data-l="State">{{if eq .State "running"}}<span class="badge st-ok">running</span>{{else}}<span class="badge">{{.State}}</span>{{end}}</td>
   <td data-l="Image update">{{if eq .UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq .UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{.UpdateStatus}}</span>{{end}}{{with .UpdateDetail}}<div class="muted small wrap">{{.}}</div>{{end}}</td>
   <td data-l="Update" class="wrap small">{{template "cclass" .}}{{if .Elig.OK}} <span class="badge st-ok">eligible</span>{{with .Bulk}}<div class="muted">{{.}}</div>{{end}}{{else if .Elig.Manual}} <span class="badge">manual</span><div class="muted">{{.Elig.Reason}}</div>{{else if eq .UpdateClass "custom"}}{{range .Warnings}}<div class="warnline">{{.}}</div>{{end}}{{end}}{{if .Excluded}} <span class="badge">excluded</span>{{end}}{{if .HasTags}}<div class="muted">newer tags:{{with .TagPatch}} patch {{.}}{{end}}{{with .TagNext}} · next {{.}}{{end}}{{with .TagMajor}} · major {{.}}{{end}}</div>{{end}}</td>
@@ -200,7 +207,10 @@
 <section class="card">
   <h2>Snapshots</h2>
   {{with .SnapErr}}<p class="muted">Could not list snapshots: {{.}}</p>{{end}}
-  {{if .Snapshots}}
+  {{if .SelfHost}}
+  {{if .Snapshots}}<ul class="plain small">{{range .Snapshots}}<li>{{.Name}} <span class="muted">({{ts .SnapTime}})</span></li>{{end}}</ul>{{end}}
+  <p class="muted">labrat does not roll back its own host: the rollback would also roll back labrat's own database. To restore, stop labrat, then roll back from the Proxmox UI.</p>
+  {{else if .Snapshots}}
   <form method="post" action="/hosts/{{$h.ID}}/rollback" class="stack" hx-confirm="{{if .Reviewing}}{{template "reviewwarn" .}} {{end}}Roll {{$h.Name}} back? Everything since the snapshot is lost.">
     {{if .Reviewing}}<input type="hidden" name="cancel_review" value="1">{{end}}
     <label>Roll back to

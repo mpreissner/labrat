@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -177,18 +178,55 @@ func TestParseReport(t *testing.T) {
 
 func TestSBOMScript(t *testing.T) {
 	id := "sha256:" + strings.Repeat("a", 64)
-	s, err := SBOMScript(DefaultTrivyImage, id)
-	if err != nil {
-		t.Fatal(err)
+	for _, rt := range []string{"", "docker", "podman"} {
+		s, err := SBOMScript(rt, DefaultTrivyImage, id)
+		if err != nil {
+			t.Fatal(rt, err)
+		}
+		if !strings.Contains(s, "IMG='"+id+"'") || !strings.Contains(s, "TRIVY='"+DefaultTrivyImage+"'") {
+			t.Error(rt, "script missing image or trivy")
+		}
+		if err := exec.Command("sh", "-n", "-c", s).Run(); err != nil {
+			t.Errorf("%s: sh -n: %v", rt, err)
+		}
 	}
-	if !strings.Contains(s, "IMG='"+id+"'") || !strings.Contains(s, "TRIVY='"+DefaultTrivyImage+"'") {
-		t.Error("script missing image or trivy")
+	d, _ := SBOMScript("docker", DefaultTrivyImage, id)
+	if strings.Contains(d, "podman") || !strings.Contains(d, "docker run --rm -v /var/run/docker.sock") {
+		t.Error("docker script changed")
 	}
-	if _, err := SBOMScript(DefaultTrivyImage, "sha256:x';rm -rf /'"); err == nil {
+	p, _ := SBOMScript("podman", DefaultTrivyImage, id)
+	for _, want := range []string{
+		"systemctl enable --now podman.socket",
+		"@@SECTION host_change",
+		HostChangePodmanSocket,
+		`-v "$SOCK":/var/run/docker.sock:ro`,
+		"podman image save --format docker-archive",
+		"--network none",
+		"--input /in/img.tar",
+		`[ "$need" -gt "${free:-0}" ]`,
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("podman script lacks %q", want)
+		}
+	}
+	if _, err := SBOMScript("lxc", DefaultTrivyImage, id); err == nil {
+		t.Error("unknown runtime accepted")
+	}
+	if _, err := SBOMScript("docker", DefaultTrivyImage, "sha256:x';rm -rf /'"); err == nil {
 		t.Error("bad id accepted")
 	}
-	if _, err := SBOMScript("trivy'; reboot", id); err == nil {
+	if _, err := SBOMScript("docker", "trivy'; reboot", id); err == nil {
 		t.Error("bad trivy image accepted")
+	}
+}
+
+func TestSBOMHostChange(t *testing.T) {
+	out := "@@SECTION host_change\n" + HostChangePodmanSocket + "\n@@SECTION note\n@@SECTION end\n"
+	if got := SBOMHostChange(out); got != HostChangePodmanSocket {
+		t.Errorf("got %q", got)
+	}
+	if got := SBOMHostChange("@@SECTION note\n@@SECTION end\n"); got != "" {
+		t.Errorf("got %q", got)
 	}
 }
 

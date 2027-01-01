@@ -39,6 +39,7 @@ type planHost struct {
 	Band      string         `json:"band"`
 	Fixed     int            `json:"vulns_fixed"`
 	ReviewJob int64          `json:"review_job,omitempty"`
+	Self      bool           `json:"labrat_host,omitempty"` // no reboot, no rollback
 	Updates   []store.Update `json:"updates"`
 }
 
@@ -121,7 +122,7 @@ func (s *Server) patchPlan(ctx context.Context, set, node string) (*patchPlan, e
 			p.UpToDate++
 			continue
 		}
-		ph := planHost{ID: h.ID, Name: h.Name, Node: h.Node, ScanID: h.LastScanID, ScannedAt: h.Scan.FinishedAt, ReviewJob: review, Updates: ups}
+		ph := planHost{ID: h.ID, Name: h.Name, Node: h.Node, ScanID: h.LastScanID, ScannedAt: h.Scan.FinishedAt, ReviewJob: review, Self: s.Runner.IsSelfHost(h.ID), Updates: ups}
 		if s.Runner.ScanInterval > 0 && h.Scan.FinishedAt > 0 {
 			ph.Stale = time.Since(time.Unix(h.Scan.FinishedAt, 0)) > s.Runner.ScanInterval
 		}

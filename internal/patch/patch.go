@@ -66,6 +66,15 @@ type Options struct {
 	AllEligible  bool              `json:"all_eligible,omitempty"`
 	RemoveImages bool              `json:"remove_images,omitempty"`
 	FromJob      int64             `json:"from_job,omitempty"`
+	// Bump is a version bump's group (patch or next) and BumpPlans its tag
+	// tokens, frozen from ScanID. ReadNotes confirms the release notes of a
+	// next-release bump were read. ConfirmRestore confirms rolling back a
+	// bump of a stateful image or identity provider by restoring its files
+	// rather than the guest snapshot.
+	Bump           string     `json:"bump,omitempty"`
+	BumpPlans      []BumpPlan `json:"bump_plans,omitempty"`
+	ReadNotes      bool       `json:"read_notes,omitempty"`
+	ConfirmRestore bool       `json:"confirm_restore,omitempty"`
 }
 
 // Summary describes an apply's patch set for job lists: "security, 12
@@ -74,6 +83,14 @@ func (o Options) Summary() string {
 	switch {
 	case o.FromJob != 0:
 		return fmt.Sprintf("from job %d", o.FromJob)
+	case len(o.BumpPlans) == 1 && len(o.BumpPlans[0].Containers) == 1:
+		return o.BumpPlans[0].Containers[0] + " → " + o.BumpPlans[0].NewTag
+	case len(o.BumpPlans) == 1:
+		return fmt.Sprintf("%d containers → %s", len(o.BumpPlans[0].Containers), o.BumpPlans[0].NewTag)
+	case len(o.BumpPlans) > 1:
+		return fmt.Sprintf("%s, %d containers", o.Bump, len(o.Containers))
+	case o.AllEligible && o.Bump != "":
+		return o.Bump + ", all eligible"
 	case o.AllEligible:
 		return "all eligible"
 	case len(o.Containers) == 1:
@@ -235,6 +252,13 @@ func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options)
 			return 0, errors.New("host is out of scope")
 		}
 		if err := r.freezeContainers(ctx, h, kind, &opts); err != nil {
+			return 0, err
+		}
+	case KindContainerBump:
+		if !h.InScope() {
+			return 0, errors.New("host is out of scope")
+		}
+		if err := r.freezeBump(ctx, h, &opts); err != nil {
 			return 0, err
 		}
 	case KindContainerRollback:
@@ -405,6 +429,8 @@ func (r *Runner) run(ctx context.Context, id int64) {
 			err = r.containerRollback(ctx, j, h, opts)
 		case KindContainerRemove:
 			err = r.containerRemove(ctx, j, h, opts)
+		case KindContainerBump:
+			err = r.containerBump(ctx, j, h, opts)
 		default:
 			err = fmt.Errorf("unknown job kind %q", j.Kind)
 		}

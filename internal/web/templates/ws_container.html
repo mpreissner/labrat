@@ -19,6 +19,7 @@
   {{with $c.ImageCreated}}<div><dt>Image built</dt><dd>{{.}}</dd></div>{{end}}
   {{with $c.BaseName}}<div><dt>Base image</dt><dd class="wrap">{{.}}{{if $c.BaseMoved}} <span class="badge st-degraded">newer base published</span>{{end}}</dd></div>{{end}}
   {{with $c.ComposeDir}}<div><dt>Compose files</dt><dd class="wrap small mono">{{.}}{{range $c.ComposeFiles}}<div>{{.}}</div>{{end}}{{if $c.ComposeMissing}}<span class="badge st-failed">missing</span>{{end}}</dd></div>{{end}}
+  {{if $c.HasTags}}<div><dt>Newer tags</dt><dd>{{with $c.TagPatch}}<span class="badge">patch {{.}}</span> {{end}}{{with $c.TagNext}}<span class="badge">next {{.}}</span> {{end}}{{with $c.TagMajor}}<span class="badge">major {{.}}</span>{{end}}{{with $c.ReleaseNotes}}<div class="small"><a href="{{.}}" target="_blank" rel="noopener noreferrer">Release notes</a></div>{{end}}</dd></div>{{end}}
   <div><dt>Update class</dt><dd>{{template "cclass" $c}}<div class="muted small wrap">{{$c.ClassReason}}</div></dd></div>
 </dl>
 
@@ -49,6 +50,46 @@
   <p class="muted small">You can also label the container <code>labrat.update=false</code>.</p>
   {{end}}
 </section>
+
+{{if and $c.HasTags (not $c.Self)}}
+<section class="card">
+  <h2>Newer version</h2>
+  <p>{{$c.Name}} runs tag <code>{{with $c.ImageRef}}{{.}}{{end}}</code>.{{with $c.ReleaseNotes}} <a href="{{.}}" target="_blank" rel="noopener noreferrer">Read the release notes</a>.{{end}}
+  {{if eq $c.TagSource "literal"}}labrat changes the tag on the image line of <code>{{$c.TagFile}}</code>{{else if eq $c.TagSource "env"}}labrat changes <code>{{$c.TagVar}}</code> in <code>{{$c.TagFile}}</code>{{else if eq $c.TagSource "default"}}labrat adds <code>{{$c.TagVar}}=&lt;tag&gt;</code> to <code>{{$c.TagFile}}</code>{{end}}{{if $c.TagSource}}{{if ne $c.TagSource "manual"}}, keeping a backup beside it, then pulls the new image and recreates every service that shares the tag. Rolling back restores the file.{{end}}{{end}}</p>
+  {{if $c.TagPatch}}
+  <h3>Patch: {{$c.TagPatch}}</h3>
+  {{if $c.PatchElig.OK}}
+  <form method="post" action="/hosts/{{$h.ID}}/containers-bump" class="stack" hx-confirm="Move {{$c.Name}} to tag {{$c.TagPatch}}? {{join $c.PatchRisk.Reasons "; "}}.">
+    <input type="hidden" name="scan_id" value="{{$h.LastScanID}}">
+    <input type="hidden" name="cid" value="{{$c.ID}}">
+    <input type="hidden" name="bump" value="patch">
+    <p>Update risk <span class="badge b-{{if ge $c.PatchRisk.Score 55}}high{{else if ge $c.PatchRisk.Score 25}}medium{{else}}low{{end}}">{{$c.PatchRisk.Score}}</span> <span class="muted small">{{join $c.PatchRisk.Reasons "; "}}</span></p>
+    <label class="check"><input type="checkbox" name="no_snapshot" value="1"> skip the snapshot</label>
+    <label class="check"><input type="checkbox" name="ack_no_snapshot" value="1"> I accept that skipping the snapshot leaves only the file rollback</label>
+    <button class="danger" {{if .Busy}}disabled{{end}}>Bump to {{$c.TagPatch}}</button>
+  </form>
+  {{else}}<p>{{if $c.PatchElig.Manual}}<span class="badge">manual</span> {{end}}{{$c.PatchElig.Reason}}.</p>{{end}}
+  {{end}}
+  {{if $c.TagNext}}
+  <h3>Next release: {{$c.TagNext}}</h3>
+  {{if $c.NextElig.OK}}
+  <form method="post" action="/hosts/{{$h.ID}}/containers-bump" class="stack" hx-confirm="Move {{$c.Name}} to the next release, {{$c.TagNext}}? {{join $c.NextRisk.Reasons "; "}}.">
+    <input type="hidden" name="scan_id" value="{{$h.LastScanID}}">
+    <input type="hidden" name="cid" value="{{$c.ID}}">
+    <input type="hidden" name="bump" value="next">
+    <p>Update risk <span class="badge b-{{if ge $c.NextRisk.Score 55}}high{{else if ge $c.NextRisk.Score 25}}medium{{else}}low{{end}}">{{$c.NextRisk.Score}}</span> <span class="muted small">{{join $c.NextRisk.Reasons "; "}}</span></p>
+    <p class="warnline">A new release can change configuration or migrate data. labrat always takes a snapshot first{{if $c.Risk.Stateful}}, and for this image the snapshot is the safe rollback{{end}}.</p>
+    <label class="check"><input type="checkbox" name="read_notes" value="1" required> I have read the release notes for {{$c.TagNext}}</label>
+    <button class="danger" {{if .Busy}}disabled{{end}}>Bump to {{$c.TagNext}}</button>
+  </form>
+  {{else}}<p>{{if $c.NextElig.Manual}}<span class="badge">manual</span> {{end}}{{$c.NextElig.Reason}}.</p>{{end}}
+  {{end}}
+  {{with $c.TagMajor}}
+  <h3>Major release: {{.}}</h3>
+  <p>labrat does not bump major releases. Follow the upstream upgrade guide and change the tag yourself.</p>
+  {{end}}
+</section>
+{{end}}
 
 {{if not $c.Self}}
 <section class="card">

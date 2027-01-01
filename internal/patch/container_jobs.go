@@ -22,7 +22,7 @@ const (
 
 // IsContainerKind reports whether a job kind changes a host's containers.
 func IsContainerKind(kind string) bool {
-	return kind == KindContainerUpdate || kind == KindContainerRollback || kind == KindContainerRemove
+	return kind == KindContainerUpdate || kind == KindContainerRollback || kind == KindContainerRemove || kind == KindContainerBump
 }
 
 // ContainerChange is one container in a container job, frozen at enqueue
@@ -153,11 +153,20 @@ func (r *Runner) checkRollbackSource(ctx context.Context, h *store.Host, opts *O
 	if err != nil {
 		return fmt.Errorf("container update %d: %w", opts.FromJob, err)
 	}
-	if src.HostID != h.ID || src.Kind != KindContainerUpdate {
-		return errors.New("that job is not a container update on this host")
+	if src.HostID != h.ID || (src.Kind != KindContainerUpdate && src.Kind != KindContainerBump) {
+		return errors.New("that job is not a container update or bump on this host")
 	}
 	if !src.Done() {
-		return errors.New("that container update has not finished")
+		return errors.New("that container job has not finished")
+	}
+	if src.Kind == KindContainerBump {
+		if len(bumpRestores(ParseOptions(src.Options))) == 0 {
+			return errors.New("that bump changed no files to restore")
+		}
+		if who := BumpRestoreNeedsConfirm(src); len(who) > 0 && !opts.ConfirmRestore {
+			return fmt.Errorf("%s may have migrated data the old version cannot read: the guest snapshot is the safe rollback; confirm to restore the files anyway", strings.Join(who, ", "))
+		}
+		return nil
 	}
 	if len(rollbackSet(ParseOptions(src.Options).Containers)) == 0 {
 		return errors.New("that container update recorded no old images to roll back to")
@@ -168,7 +177,16 @@ func (r *Runner) checkRollbackSource(ctx context.Context, h *store.Host, opts *O
 // CanRollBackContainers reports whether a finished container update
 // recorded old images a container rollback can restore.
 func CanRollBackContainers(j *store.Job) bool {
-	return j != nil && j.Kind == KindContainerUpdate && j.Done() && len(rollbackSet(ParseOptions(j.Options).Containers)) > 0
+	if j == nil || !j.Done() {
+		return false
+	}
+	switch j.Kind {
+	case KindContainerBump:
+		return len(bumpRestores(ParseOptions(j.Options))) > 0
+	case KindContainerUpdate:
+		return len(rollbackSet(ParseOptions(j.Options).Containers)) > 0
+	}
+	return false
 }
 
 // rollbackSet keeps the containers an update recorded an old image for.
@@ -337,8 +355,14 @@ func (r *Runner) containerUpdate(ctx context.Context, j *store.Job, h *store.Hos
 	if runErr != nil {
 		return fmt.Errorf("update: %w%s", runErr, r.rollbackHint(ctx, j.ID))
 	}
-	failed := res.Exit != 0
+	return r.afterRecreate(ctx, j, h, t, &opts, res, r.containerRollbackHint(opts)+r.rollbackHint(ctx, j.ID))
+}
 
+// afterRecreate waits for a container job's recreated containers, rescans
+// and records each container's new image. hint is added to a degraded
+// result.
+func (r *Runner) afterRecreate(ctx context.Context, j *store.Job, h *store.Host, t remote.Target, opts *Options, res *remote.Result, hint string) error {
+	failed := res.Exit != 0
 	bad, herr := r.waitHealthy(ctx, j.ID, t, names(opts.Containers))
 	r.logf(ctx, j.ID, "rescanning")
 	post, serr := r.scan(ctx, j.ID, h, false)
@@ -354,22 +378,20 @@ func (r *Runner) containerUpdate(ctx context.Context, j *store.Job, h *store.Hos
 				unchanged++
 			}
 		}
-		_ = r.Store.SetJobOptions(context.WithoutCancel(ctx), j.ID, opts)
+		_ = r.Store.SetJobOptions(context.WithoutCancel(ctx), j.ID, *opts)
 		if unchanged > 0 {
 			r.logf(ctx, j.ID, "%d containers still run their old image", unchanged)
 		}
 	}
-
-	hint := r.containerRollbackHint(opts) + r.rollbackHint(ctx, j.ID)
 	switch {
 	case failed:
 		return degraded("compose reported errors (exit %d)%s", res.Exit, hint)
 	case herr != nil:
 		return degraded("containers recreated but %v%s", herr, hint)
 	case len(bad) > 0:
-		return degraded("not ready after the update: %s%s", strings.Join(bad, ", "), hint)
+		return degraded("not ready after the change: %s%s", strings.Join(bad, ", "), hint)
 	case serr != nil:
-		return degraded("containers updated but the rescan failed: %v", serr)
+		return degraded("containers changed but the rescan failed: %v", serr)
 	}
 	r.logf(ctx, j.ID, "all %d containers are ready", len(opts.Containers))
 	return nil
@@ -388,6 +410,9 @@ func (r *Runner) containerRollback(ctx context.Context, j *store.Job, h *store.H
 	src, err := r.Store.Job(ctx, opts.FromJob)
 	if err != nil {
 		return err
+	}
+	if src.Kind == KindContainerBump {
+		return r.bumpRollback(ctx, j, h, src)
 	}
 	cs := rollbackSet(ParseOptions(src.Options).Containers)
 	if len(cs) == 0 {

@@ -241,6 +241,9 @@ type Image struct {
 	// BaseName and BaseDigest are the OCI base-image labels, if set.
 	BaseName   string
 	BaseDigest string
+	// Source is the org.opencontainers.image.source label: where the
+	// image is built from, used to link its release notes.
+	Source string
 }
 
 func (r *Result) OSID() string        { return r.OS["ID"] }
@@ -539,6 +542,7 @@ func ParseImages(lines []string) []Image {
 		if json.Unmarshal([]byte(f[5]), &cfg) == nil {
 			im.BaseName = cfg.Labels["org.opencontainers.image.base.name"]
 			im.BaseDigest = cfg.Labels["org.opencontainers.image.base.digest"]
+			im.Source = cfg.Labels["org.opencontainers.image.source"]
 		}
 		out = append(out, im)
 	}

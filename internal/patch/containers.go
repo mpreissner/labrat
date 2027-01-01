@@ -71,7 +71,7 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 	for _, im := range cr.Images {
 		imgs[im.ID] = im
 		meta = append(meta, store.ContainerImage{ID: im.ID, RepoTags: im.RepoTags, RepoDigests: im.RepoDigests, Platform: im.Platform,
-			Created: im.Created, BaseName: im.BaseName, BaseDigest: im.BaseDigest})
+			Created: im.Created, BaseName: im.BaseName, BaseDigest: im.BaseDigest, Source: im.Source})
 	}
 	for _, c := range cr.Containers {
 		if _, ok := imgs[c.ImageID]; !ok { // image vanished between the two docker calls
@@ -118,6 +118,7 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 			ComposeMissing: c.ComposeMissing, OptOut: strings.EqualFold(strings.TrimSpace(c.UpdateLabel), "false"), BaseMoved: moved,
 		})
 	}
+	warnings = append(warnings, r.tagCandidates(ctx, t, rows)...)
 	if err := r.Store.PutContainers(ctx, scanID, rows); err != nil {
 		return append(warnings, "containers: "+err.Error())
 	}

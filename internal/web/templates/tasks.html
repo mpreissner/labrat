@@ -26,7 +26,7 @@
     {{with .Job.Snapshot}}<div><dt>Snapshot</dt><dd><code>{{.}}</code></dd></div>{{end}}
   </dl>
   {{with .Job.Error}}<div class="flash {{if eq $.Job.Status "degraded"}}warn{{else}}err{{end}}">{{.}}</div>{{end}}
-  {{if .CanRollBack}}<form method="post" action="/hosts/{{.Job.HostID}}/containers-rollback" class="inline" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML" hx-confirm="Put back the images this update replaced and recreate those containers?"><input type="hidden" name="from_job" value="{{.Job.ID}}"><button class="danger">Roll back containers</button></form>{{end}}
+  {{if .CanRollBack}}<form method="post" action="/hosts/{{.Job.HostID}}/containers-rollback" class="{{if .RestoreConfirm}}stack{{else}}inline{{end}}" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML" hx-confirm="{{if eq .Job.Kind "container-bump"}}Restore the files this bump changed and recreate those containers on the old tag?{{else}}Put back the images this update replaced and recreate those containers?{{end}}"><input type="hidden" name="from_job" value="{{.Job.ID}}">{{with .RestoreConfirm}}<p class="warnline">{{join . ", "}} may have migrated data the old version cannot read: rolling back to the job's guest snapshot is the safe way back.</p><label class="check"><input type="checkbox" name="confirm_restore" value="1" required> restore the files anyway</label>{{end}}<button class="danger">Roll back containers</button></form>{{end}}
   <pre class="log">{{range .Logs}}<span class="t">{{ts .TS}}</span> {{.Line}}
 {{else}}waiting for worker…{{end}}</pre>
 </div>

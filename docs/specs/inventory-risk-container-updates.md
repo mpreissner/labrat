@@ -390,6 +390,14 @@ Each candidate is sorted into one of three groups:
 | **Next release** | The next release line after the current one. | `2026.8.x` → `2026.11.1` (the newest patch of that line) | A bump for this container only, never in bulk, with a "read the release notes" confirmation. |
 | **Major** | The first part changes, or the tag has a single part. | `postgres:16-alpine` → `17-alpine` | Information only: "major version available: manual". Never bumped by labrat, because data formats can change (postgres needs `pg_upgrade`). |
 
+Two refinements, as built:
+
+- **Calendar versions.** A three-part tag whose first part is a year
+  (2000–2199) moves to a new year as a *next release*, not a major one:
+  `2025.12.3` → `2026.2.1` is authentik's next line, not a breaking major.
+- **Two-part tags** (`postgres:16.4`) have no next group: the line is the
+  first part, so `16.4` → `16.6` is a patch and `16.x` → `17.x` is major.
+
 A bump moves **at most one release line per job**. Projects such as
 authentik require upgrades in order, so a container two lines behind is
 offered the next line first. The container page shows the current tag, the
@@ -424,9 +432,18 @@ them even if only one was selected.
 4. Run `docker compose config --images` again. If the affected services do
    not resolve to the new reference, restore the backup and fail, with
    nothing recreated.
-5. `docker compose … up -d --pull always --no-deps S…` for the affected
-   services, then the same health wait (3 minutes, degraded on failure) and
-   rescan as a refresh.
+5. `docker compose … pull S…` for the affected services. If the pull fails
+   (a tag that was listed but has no image for this platform, a registry
+   outage), restore the backup and fail with nothing recreated. Pulling as
+   its own step, rather than `up --pull always`, is what makes that failure
+   safe to undo.
+6. `docker compose … up -d --no-deps S…`, then the same health wait
+   (3 minutes, degraded on failure) and rescan as a refresh.
+
+Only the changed tag line goes to the job log: `.env` files hold secrets, so
+labrat reads them without logging and never prints the rest of the file.
+When anything fails before the recreate, the files are left as they were
+and there is nothing to roll back.
 
 **Rollback:** `container-rollback` restores the backup file and runs
 `up -d --no-deps` with the old image, which is still present because old

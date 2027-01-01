@@ -581,7 +581,7 @@ func optionsFromForm(r *http.Request) patch.Options {
 var jobActions = map[string]string{
 	"scan": patch.KindScan, "apply": patch.KindApply, "rollback": patch.KindRollback, "review": patch.KindReview,
 	"containers-update": patch.KindContainerUpdate, "containers-rollback": patch.KindContainerRollback,
-	"containers-remove": patch.KindContainerRemove,
+	"containers-remove": patch.KindContainerRemove, "containers-bump": patch.KindContainerBump,
 }
 
 func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
@@ -672,7 +672,8 @@ func (s *Server) jobLogFragment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	s.fragment(w, http.StatusOK, "ws_datacenter.html", "joblog", map[string]any{"Job": j, "Logs": logs, "CanRollBack": patch.CanRollBackContainers(j)})
+	s.fragment(w, http.StatusOK, "ws_datacenter.html", "joblog", map[string]any{"Job": j, "Logs": logs, "CanRollBack": patch.CanRollBackContainers(j),
+		"RestoreConfirm": patch.BumpRestoreNeedsConfirm(j)})
 }
 
 // ---- settings ----

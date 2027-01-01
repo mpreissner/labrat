@@ -313,9 +313,9 @@ const (
 // vulnRollup groups the vulns of every in-scope host's latest scan, OS
 // packages and container images, by vuln: known exploited first, then by
 // CVSS. src limits it to one source. Findings that cannot run where they
-// are (risk.Inert) are left out unless showInert. It returns at most
-// maxRollup rows, the number it left out and the inert findings it hid.
-func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string, showInert bool) ([]*rollVuln, int, int, error) {
+// are (risk.Inert) are left out unless showInert. It returns the rows and
+// the inert findings it hid; filterVulns trims it to maxRollup rows.
+func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string, showInert bool) ([]*rollVuln, int, error) {
 	hidden := 0
 	byID := map[string]*rollVuln{}
 	get := func(v store.Vuln) *rollVuln {
@@ -339,7 +339,7 @@ func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string
 		if src != srcContainer {
 			vs, err := s.Store.ScanVulns(ctx, h.Scan.ID)
 			if err != nil {
-				return nil, 0, 0, err
+				return nil, 0, err
 			}
 			for _, v := range vs {
 				if !showInert && risk.InertAll(v.Packages, h.Kind == "lxc") != "" {
@@ -368,12 +368,12 @@ func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string
 		}
 		cs, err := s.Store.Containers(ctx, h.Scan.ID)
 		if err != nil {
-			return nil, 0, 0, err
+			return nil, 0, err
 		}
 		for _, c := range cs {
 			ivs, err := s.Store.ImageVulns(ctx, c.ImageID)
 			if err != nil {
-				return nil, 0, 0, err
+				return nil, 0, err
 			}
 			seen := map[string]int{} // vuln -> its index in rv.Hosts for this container
 			for _, iv := range ivs {
@@ -428,12 +428,7 @@ func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string
 		}
 		return a.ID < b.ID
 	})
-	more := 0
-	if len(out) > maxRollup {
-		more = len(out) - maxRollup
-		out = out[:maxRollup]
-	}
-	return out, more, hidden, nil
+	return out, hidden, nil
 }
 
 func contains(xs []string, x string) bool {
@@ -443,4 +438,20 @@ func contains(xs []string, x string) bool {
 		}
 	}
 	return false
+}
+
+// containerCount counts the containers of the in-scope, scanned hosts.
+func (s *Server) containerCount(ctx context.Context, hosts []*store.Host) (int, error) {
+	n := 0
+	for _, h := range hosts {
+		if !h.InScope() || h.Scan == nil {
+			continue
+		}
+		cs, err := s.Store.Containers(ctx, h.Scan.ID)
+		if err != nil {
+			return 0, err
+		}
+		n += len(cs)
+	}
+	return n, nil
 }

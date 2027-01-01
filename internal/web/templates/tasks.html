@@ -1,7 +1,7 @@
 {{define "tasks"}}{{with .Tasks}}<section id="tasks" hx-get="/fragments/tasks" hx-trigger="load delay:{{.Poll}}s, refresh-tasks from:body" hx-target="this" hx-swap="outerHTML" data-active="{{.Active}}">
 <div class="tasks-scroll">
 <table class="grid tasks" role="grid">
-<thead><tr><th>Start</th><th>End</th><th>Host</th><th>Kind</th><th>Status</th><th>Took</th><th class="wrap">Detail</th></tr></thead>
+<thead><tr><th>Start</th><th>End</th><th>Host</th><th>Kind</th><th>Status</th><th>Took</th><th class="wrap">Detail <a class="pane-all" href="/?tab=tasks" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML">All tasks →</a></th></tr></thead>
 <tbody>{{range .Jobs}}<tr data-job="{{.ID}}" data-status="{{.Status}}" data-host="{{or .HostName .HostID}}" data-kind="{{.Kind}}" tabindex="0" role="row">
   <td>{{clock (or .StartedAt .CreatedAt)}}</td>
   <td>{{clock .FinishedAt}}</td>

@@ -4,7 +4,7 @@
   <h1><svg class="ic"><use href="/static/icons.svg#{{$h.Kind}}"/></svg> {{$h.Name}} <span class="muted small">{{$h.ID}}{{with $h.Node}}{{if ne . $h.Name}} · {{.}}{{end}}{{end}}</span>{{if .SelfHost}} <span class="badge b-medium" title="{{.SelfLimits}}">labrat runs here</span>{{end}}</h1>
   <div class="actions">
     {{if .LLM}}{{if $s}}<form method="post" action="/hosts/{{$h.ID}}/review" class="inline"><button {{if or .Busy .Reviewing}}disabled{{end}}>LLM review</button></form>{{end}}{{end}}
-    {{if eq $h.Kind "node"}}{{if .Guests}}
+    {{if eq $h.Kind "node"}}{{if .Guests.Rows}}
     <button class="danger" hx-get="/patch/security?node={{$h.Name}}" hx-target="#patchdialog" hx-swap="innerHTML">Security patches</button>
     <button hx-get="/patch/all?node={{$h.Name}}" hx-target="#patchdialog" hx-swap="innerHTML">All patches</button>
     {{end}}{{end}}
@@ -82,7 +82,7 @@
 </section>
 {{end}}
 <section class="tiles">
-  <div class="tile"><b>{{len .Guests}}</b><span>guests</span></div>
+  <div class="tile"><b>{{len .Guests.Rows}}</b><span>guests</span></div>
   <div class="tile"><b>{{.Roll.Updates}}</b><span>pending updates</span></div>
   <div class="tile {{if .Roll.KEV}}hot{{end}}"><b>{{.Roll.KEV}}</b><span>known exploited</span></div>
   <div class="tile"><b>{{.Roll.Reboot}}</b><span>need reboot</span></div>

@@ -176,6 +176,7 @@ var addedColumns = []struct{ table, column, decl string }{
 	{"containers", "runtime", "TEXT NOT NULL DEFAULT 'docker'"}, // docker | podman
 	{"containers", "systemd_unit", "TEXT NOT NULL DEFAULT ''"},  // PODMAN_SYSTEMD_UNIT (quadlet)
 	{"containers", "auto_update", "TEXT NOT NULL DEFAULT ''"},   // io.containers.autoupdate
+	{"containers", "owner", "TEXT NOT NULL DEFAULT ''"},         // orchestrator labels: home-assistant, swarm, …
 	{"container_images", "runtime", "TEXT NOT NULL DEFAULT 'docker'"},
 	{"container_images", "title", "TEXT NOT NULL DEFAULT ''"}, // org.opencontainers.image.title
 }

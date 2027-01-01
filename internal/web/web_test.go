@@ -790,3 +790,83 @@ func TestSelfGuardUI(t *testing.T) {
 		}
 	}
 }
+
+func TestAdoptUI(t *testing.T) {
+	ts, st, c := newTestServer(t)
+	ctx := context.Background()
+	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
+
+	id, err := st.StartScan(ctx, "qemu/101")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishScan(ctx, &store.ScanResult{Scan: store.Scan{ID: id, HostID: "qemu/101", Status: "ok", Platform: "debian"}}); err != nil {
+		t.Fatal(err)
+	}
+	img := "sha256:" + strings.Repeat("c", 64)
+	if err := st.PutImages(ctx, []store.ContainerImage{{ID: img, RepoTags: []string{"nginx:1.27"}, Title: "nginx"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutContainers(ctx, id, []store.Container{
+		{ID: "r1", Name: "web", ImageRef: "nginx:1.27", ImageID: img, State: "running", Runtime: "docker", UpdateClass: "off-the-shelf"},
+		{ID: "r2", Name: "portainer-agent", ImageRef: "nginx:1.27", ImageID: img, State: "running", Runtime: "docker", Owner: "portainer", UpdateClass: "off-the-shelf"},
+		{ID: "k1", Name: "app", ImageRef: "nginx:1.27", ImageID: img, State: "running", Runtime: "docker", Project: "app", Service: "app", UpdateClass: "off-the-shelf"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, body := get(t, c, ts.URL+"/hosts/qemu/101")
+	if !strings.Contains(body, "1 container started with <code>docker run</code> can be brought under compose") {
+		t.Error("host summary lacks the adoption note")
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101?tab=containers")
+	if !strings.Contains(body, "1 container was started with <code>docker run</code> and can be brought under compose") {
+		t.Error("containers tab lacks the adoption note")
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101/containers/r1")
+	for _, want := range []string{"Convert to compose", `hx-get="/hosts/qemu/101/containers/r1/adopt"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("docker run container page lacks %q", want)
+		}
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101/containers/r2")
+	if strings.Contains(body, "/adopt") || !strings.Contains(body, "Not convertible to compose: managed by portainer") {
+		t.Error("portainer container: want the reason, no convert button")
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101/containers/k1")
+	if strings.Contains(body, "/adopt") || strings.Contains(body, "Not convertible") {
+		t.Error("compose container offers or explains conversion")
+	}
+
+	// The preview of an unknown container is an error fragment.
+	code, body := get(t, c, ts.URL+"/hosts/qemu/101/containers/nope/adopt")
+	if code != http.StatusOK || !strings.Contains(body, `class="flash err"`) {
+		t.Errorf("preview of unknown container = %d %q", code, body)
+	}
+	// Queuing needs the previewed configuration hash.
+	r := post(t, c, ts, "/hosts/qemu/101/containers-adopt", url.Values{"cid": {"r1"}, "config_hash": {"bogus"}}, ts.URL)
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "err=") {
+		t.Errorf("adopt without a valid hash redirected to %q", loc)
+	}
+	r = post(t, c, ts, "/hosts/qemu/101/containers-adopt", url.Values{"cid": {"r1"}, "config_hash": {strings.Repeat("a", 64)}, "no_snapshot": {"1"}}, ts.URL)
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "Confirm") {
+		t.Errorf("unacknowledged no-snapshot adopt redirected to %q", loc)
+	}
+
+	// The adopted compose directory setting.
+	post(t, c, ts, "/settings/containers", url.Values{"mode": {"discover"}, "adopt_dir": {"/srv/compose/"}}, ts.URL)
+	if v := st.Setting(ctx, patch.SettingAdoptDir); v != "/srv/compose" {
+		t.Errorf("adopt_dir = %q", v)
+	}
+	r = post(t, c, ts, "/settings/containers", url.Values{"mode": {"discover"}, "adopt_dir": {"compose"}}, ts.URL)
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "err=") {
+		t.Errorf("relative adopt_dir redirected to %q", loc)
+	}
+	if v := st.Setting(ctx, patch.SettingAdoptDir); v != "/srv/compose" {
+		t.Errorf("adopt_dir after a bad value = %q", v)
+	}
+	_, body = get(t, c, ts.URL+"/settings")
+	if !strings.Contains(body, `name="adopt_dir" value="/srv/compose"`) {
+		t.Error("settings lacks the adopted compose directory")
+	}
+}

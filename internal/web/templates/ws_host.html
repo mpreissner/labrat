@@ -36,6 +36,7 @@
   <div><dt>Scanned</dt><dd>{{ts .FinishedAt}}</dd></div>
   {{end}}
 </dl>
+{{if $h.InScope}}{{with .D.CSum.Adoptable}}<div class="flash">{{.}} container{{if ne . 1}}s{{end}} started with <code>docker run</code> can be brought under compose so labrat can update {{if ne . 1}}them{{else}}it{{end}}. <a href="?tab=containers">See containers</a></div>{{end}}{{end}}
 {{with .D.LastError}}<div class="flash err">Last scan failed {{ago .FinishedAt}}: {{.Error}}</div>{{end}}
 {{with $s}}
   {{if eq .Status "unsupported"}}<div class="flash warn">{{.Error}} Exclude this host to hide it from the dashboard.</div>{{end}}
@@ -148,7 +149,7 @@
 
 {{else if eq .Tab "containers"}}
 {{$cs := .D.CSum}}
-{{if and $h.InScope (or $cs.Eligible $cs.Skipped $cs.Removable $cs.Patchable)}}
+{{if and $h.InScope (or $cs.Eligible $cs.Skipped $cs.Removable $cs.Patchable $cs.Adoptable)}}
 <section class="card">
   <h2>Container updates</h2>
   {{if $cs.Eligible}}
@@ -174,6 +175,7 @@
     <button class="danger" {{if .Busy}}disabled{{end}}>Bump {{$cs.Patchable}} to the newest patch</button>
   </form>
   {{end}}
+  {{with $cs.Adoptable}}<p>{{.}} container{{if ne . 1}}s were{{else}} was{{end}} started with <code>docker run</code> and can be brought under compose, so labrat can update {{if ne . 1}}them{{else}}it{{end}}. Convert each from its page.</p>{{end}}
   {{with $cs.Skipped}}<p class="muted small">Left out of the bulk update: {{join . "; "}}. Update {{if eq (len .) 1}}it{{else}}them{{end}} from the container's page.</p>{{end}}
   {{if $cs.Removable}}
   <form id="rmleft" method="post" action="/hosts/{{$h.ID}}/containers-remove" class="stack" hx-confirm="Remove the selected leftover containers from {{$h.Name}}? Their volumes are kept.">

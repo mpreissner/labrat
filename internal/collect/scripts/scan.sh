@@ -133,7 +133,7 @@ ctr() {
   fi
   ids=$($rt ps -aq --no-trunc 2>/dev/null)
   if [ -n "$ids" ]; then
-    $rt inspect --format "$(printf '{{.Id}}\t{{.Name}}\t{{.Config.Image}}\t{{.Image}}\t{{.State.Status}}\t{{index .Config.Labels "com.docker.compose.project"}}\t{{index .Config.Labels "com.docker.compose.service"}}\t{{.HostConfig.Privileged}}\t{{.HostConfig.PidMode}}\t{{.HostConfig.NetworkMode}}\t{{json .HostConfig.CapAdd}}\t{{range .Mounts}}{{.Source}} {{end}}\t{{index .Config.Labels "com.docker.compose.project.working_dir"}}\t{{index .Config.Labels "com.docker.compose.project.config_files"}}\t{{index .Config.Labels "labrat.update"}}\t{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}\t{{index .Config.Labels "io.containers.autoupdate"}}')" $ids 2>/dev/null |
+    $rt inspect --format "$(printf '{{.Id}}\t{{.Name}}\t{{.Config.Image}}\t{{.Image}}\t{{.State.Status}}\t{{index .Config.Labels "com.docker.compose.project"}}\t{{index .Config.Labels "com.docker.compose.service"}}\t{{.HostConfig.Privileged}}\t{{.HostConfig.PidMode}}\t{{.HostConfig.NetworkMode}}\t{{json .HostConfig.CapAdd}}\t{{range .Mounts}}{{.Source}} {{end}}\t{{index .Config.Labels "com.docker.compose.project.working_dir"}}\t{{index .Config.Labels "com.docker.compose.project.config_files"}}\t{{index .Config.Labels "labrat.update"}}\t{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}\t{{index .Config.Labels "io.containers.autoupdate"}}\t{{range $k, $v := .Config.Labels}}{{$k}} {{end}}')" $ids 2>/dev/null |
     while IFS= read -r line; do
       # Appended field: 1 if every compose file still exists, 0 if one is gone.
       cf=$(printf '%s\n' "$line" | cut -f14)

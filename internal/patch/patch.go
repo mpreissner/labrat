@@ -630,9 +630,20 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 			return nil
 		}
 	}
-	script, err := collect.ApplyScript(t.Windows, packages)
-	if err != nil {
-		return err
+	// Upgrade the guest agent on its own, after everything else: its
+	// upgrade restarts the agent, which loses the output of whatever the
+	// agent is running. Kept last, only this small step needs recovering.
+	steps := [][]string{packages}
+	if h.Kind == "qemu" && !t.Windows {
+		if rest, agent := splitAgent(packages); len(agent) > 0 && len(rest) > 0 {
+			steps = [][]string{rest, agent}
+		}
+	}
+	scripts := make([]string, len(steps))
+	for i, pk := range steps {
+		if scripts[i], err = collect.ApplyScript(t.Windows, pk); err != nil {
+			return err
+		}
 	}
 
 	// Snapshot.
@@ -655,23 +666,35 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 	}
 
 	// Apply.
-	r.logf(ctx, j.ID, "applying updates")
-	actx, cancel := context.WithTimeout(ctx, 2*time.Hour)
-	res, err := r.Remote.Run(actx, t, script)
-	if errors.Is(err, pve.ErrExecLost) {
-		res, err = r.recoverApply(actx, j.ID, t, script)
+	var out strings.Builder
+	for i, script := range scripts {
+		switch {
+		case len(scripts) == 1:
+			r.logf(ctx, j.ID, "applying updates")
+		case i == 0:
+			r.logf(ctx, j.ID, "applying updates (%d packages; the guest agent follows separately)", len(steps[0]))
+		default:
+			r.logf(ctx, j.ID, "upgrading the guest agent: %s", strings.Join(steps[i], " "))
+		}
+		actx, cancel := context.WithTimeout(ctx, 2*time.Hour)
+		res, err := r.Remote.Run(actx, t, script)
+		if errors.Is(err, pve.ErrExecLost) {
+			res, err = r.recoverApply(actx, j.ID, t, script)
+		}
+		cancel()
+		if err != nil {
+			return fmt.Errorf("apply: %w%s", err, r.rollbackHint(ctx, j.ID))
+		}
+		r.logOutput(ctx, j.ID, res.Stdout, 300)
+		if s := strings.TrimSpace(res.Stderr); s != "" {
+			r.logf(ctx, j.ID, "stderr: %s", tail(s, 2000))
+		}
+		if res.Exit != 0 {
+			return fmt.Errorf("package manager exited with status %d%s", res.Exit, r.rollbackHint(ctx, j.ID))
+		}
+		out.WriteString(res.Stdout)
 	}
-	cancel()
-	if err != nil {
-		return fmt.Errorf("apply: %w", err)
-	}
-	r.logOutput(ctx, j.ID, res.Stdout, 300)
-	if s := strings.TrimSpace(res.Stderr); s != "" {
-		r.logf(ctx, j.ID, "stderr: %s", tail(s, 2000))
-	}
-	if res.Exit != 0 {
-		return fmt.Errorf("package manager exited with status %d%s", res.Exit, r.rollbackHint(ctx, j.ID))
-	}
+	res := &remote.Result{Stdout: out.String()}
 
 	// Reboot.
 	needReboot := opts.Reboot == RebootAlways
@@ -702,6 +725,18 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 	}
 	r.logf(ctx, j.ID, "health check passed; %d updates still pending", len(post.Updates))
 	return nil
+}
+
+// splitAgent separates the guest agent package from the rest of a list.
+func splitAgent(packages []string) (rest, agent []string) {
+	for _, p := range packages {
+		if p == "qemu-guest-agent" || strings.HasPrefix(p, "qemu-guest-agent.") || strings.HasPrefix(p, "qemu-guest-agent:") {
+			agent = append(agent, p)
+		} else {
+			rest = append(rest, p)
+		}
+	}
+	return rest, agent
 }
 
 // stillPending splits a frozen package list into the names the fresh

@@ -1,6 +1,6 @@
 # Read-only podman inventory and the self guard
 
-Status: draft 2027-01-01, awaiting approval. Target: 0.1.1.
+Status: approved 2027-01-01. Target: 0.1.1.
 
 Prod labrat runs on LXC 129 (node1) as a rootful podman quadlet. labrat
 scans and patches that LXC like any other host. Two gaps follow from that:

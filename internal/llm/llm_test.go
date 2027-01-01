@@ -78,7 +78,7 @@ func TestBuildPrompt(t *testing.T) {
 	h := &store.Host{Name: "web01", Kind: "qemu"}
 	sc := &store.Scan{OSName: "Debian 13", InUse: []string{"nginx"}}
 	p := BuildPrompt(h, sc, []store.Update{{Name: "nginx", Installed: "1.0", Candidate: "2.0", Jump: "major", InUse: true}},
-		[]*store.Vuln{{ID: "CVE-1", Severity: "high", CVSSScore: 8.1, Status: "fixed"}})
+		[]*store.Vuln{{ID: "CVE-1", Severity: "high", CVSSScore: 8.1, Status: "fixed"}}, nil)
 	for _, w := range []string{"web01", "Debian 13", "nginx", "2.0", "CVE-1"} {
 		if !strings.Contains(p, w) {
 			t.Errorf("prompt missing %q", w)

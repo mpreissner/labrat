@@ -286,11 +286,13 @@ const synthSystemPrompt = `You are an experienced Linux and Windows systems admi
 Each package upgrade was already evaluated on its own for breakage risk. Weigh those evaluations against this host: what it runs, its tags, failed services and pending reboot. A medium-risk upgrade of a package nothing on the host uses may not matter; a low-risk upgrade of a library a production service uses may still deserve a restart plan. Weigh the risk against the security value of the fixes listed.
 A required reboot or service restart is downtime to schedule, not a risk of breakage; mention it as a recommendation, not as a reason to rate the risk higher.
 Rate "high" only for a specific, nameable reason, "medium" for real minor upgrades of core or in-use packages, otherwise "low". Name the packages behind every concern.
+The risk rating is about breakage from the updates. Separately, weigh the security exposure that remains after they are applied: container image findings, software outside the package manager and unfixed OS findings. Containers can be escaped, so call out escape-prone containers with findings, known-exploited findings, executables no package owns and a privileged container in the concerns, and recommend the next step (pull a newer image, rebuild a custom image, remove unowned software) when one is clear.
 Respond only with JSON: {"risk": "low"|"medium"|"high", "summary": string, "concerns": [string], "recommendations": [string]}. Keep the summary under 80 words and each list item to one sentence.`
 
 // BuildSynthesisPrompt describes a host and its evaluated units. evals is
 // aligned with units; nil marks a unit that was not evaluated.
-func BuildSynthesisPrompt(h *store.Host, sc *store.Scan, units []Unit, evals []*store.UpdateEval, vulns []*store.Vuln) string {
+// hc, when set, describes the exposure the updates leave.
+func BuildSynthesisPrompt(h *store.Host, sc *store.Scan, units []Unit, evals []*store.UpdateEval, vulns []*store.Vuln, hc *HostContext) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Host: %s (%s)\n", h.Kind, Distro(sc))
 	writeHostFacts(&b, h, sc)
@@ -343,6 +345,7 @@ func BuildSynthesisPrompt(h *store.Host, sc *store.Scan, units []Unit, evals []*
 		b.WriteString("\n")
 	}
 	writeNotableVulns(&b, vulns)
+	writeExposure(&b, hc)
 	return b.String()
 }
 
@@ -366,8 +369,9 @@ func RulesApply(h *store.Host, sc *store.Scan, units []Unit, evals []*store.Upda
 	return true
 }
 
-// RulesReview writes the review for a host where RulesApply holds.
-func RulesReview(sc *store.Scan, units []Unit, evals []*store.UpdateEval) *Review {
+// RulesReview writes the review for a host where RulesApply holds. hc, when
+// set, adds the exposure the updates leave to the concerns.
+func RulesReview(sc *store.Scan, units []Unit, evals []*store.UpdateEval, hc *HostContext) *Review {
 	r := &Review{Risk: "low", Synth: "rules", Concerns: []string{}, Recommendations: []string{}}
 	r.Summary = fmt.Sprintf("All %d pending upgrades were evaluated as low risk, and nothing on this host calls for a closer look.", len(units))
 	if sc.VulnFixable > 0 {
@@ -396,10 +400,11 @@ func RulesReview(sc *store.Scan, units []Unit, evals []*store.UpdateEval) *Revie
 	if reboot {
 		r.Recommendations = append(r.Recommendations, "Schedule a reboot after applying.")
 	}
+	r.Concerns = append(r.Concerns, exposureConcerns(hc)...)
 	seen := map[string]bool{}
 	for i, e := range evals {
 		for _, w := range e.Watch {
-			if len(r.Concerns) < 5 && !seen[w] {
+			if len(r.Concerns) < 6 && !seen[w] {
 				seen[w] = true
 				r.Concerns = append(r.Concerns, units[i].Key.Unit+": "+w)
 			}
@@ -434,7 +439,9 @@ func Fingerprint(modelKey string, h *store.Host, sc *store.Scan, updates []store
 		}
 		hash.Write([]byte{1})
 	}
-	field(Distro(sc), modelKey, fmt.Sprint(PromptVersion), fmt.Sprint(sc.RebootRequired), h.Kind)
+	field(Distro(sc), modelKey, fmt.Sprint(PromptVersion), fmt.Sprint(SynthVersion), fmt.Sprint(sc.RebootRequired), h.Kind)
+	// the exposure the review weighs (stored as canonical JSON)
+	field(sc.Exposure)
 	field(keys...)
 	field(inUse...)
 	field(tags...)

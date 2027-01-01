@@ -95,7 +95,7 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 		statusCount[res[0]]++
 		rows = append(rows, store.Container{
 			ID: c.ID, Name: c.Name, ImageRef: c.ImageRef, ImageID: c.ImageID, State: c.State, Project: c.Project, Service: c.Service,
-			UpdateStatus: res[0], RemoteDigest: res[1], UpdateDetail: res[2],
+			UpdateStatus: res[0], RemoteDigest: res[1], UpdateDetail: res[2], Escape: c.Escape,
 		})
 	}
 	if err := r.Store.PutContainers(ctx, scanID, rows); err != nil {

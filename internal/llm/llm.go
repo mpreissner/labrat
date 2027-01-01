@@ -178,6 +178,7 @@ Be calibrated, not alarmist. Updates from a distribution's own stable or securit
 A required reboot or service restart is downtime to schedule, not a risk of breakage; mention it as a recommendation, not as a reason to rate the risk higher.
 Rate "high" only for a specific, nameable reason: a major version upgrade of a database, web server, language runtime, container runtime or the hypervisor stack; a distribution release upgrade; a package that will be removed; an update likely to prompt about changed config files; or services that are already failing. Rate "medium" for real upstream minor upgrades of core or in-use packages. Otherwise rate "low".
 The heuristic score is context from simple rules, not a verdict; disagree with it when the evidence warrants. Name the packages behind every concern.
+The risk rating is about breakage from the updates. Separately, weigh the security exposure that remains after they are applied: container image findings, software outside the package manager and unfixed OS findings. Containers can be escaped, so call out escape-prone containers with findings, known-exploited findings, executables no package owns and a privileged container in the concerns, and recommend the next step (pull a newer image, rebuild a custom image, remove unowned software) when one is clear.
 Respond only with JSON: {"risk": "low"|"medium"|"high", "summary": string, "concerns": [string], "recommendations": [string]}. Keep the summary under 80 words and each list item to one sentence.`
 
 var schema = map[string]any{
@@ -465,8 +466,9 @@ func truncate(s string, n int) string {
 // maxPromptUpdates caps how many updates are listed to keep prompts small.
 const maxPromptUpdates = 150
 
-// BuildPrompt describes a host, its last scan and the pending updates.
-func BuildPrompt(h *store.Host, sc *store.Scan, updates []store.Update, vulns []*store.Vuln) string {
+// BuildPrompt describes a host, its last scan and the pending updates. hc,
+// when set, describes the exposure the updates leave.
+func BuildPrompt(h *store.Host, sc *store.Scan, updates []store.Update, vulns []*store.Vuln, hc *HostContext) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Host: %s (%s on node %s)\n", h.Name, h.Kind, h.Node)
 	writeHostFacts(&b, h, sc)
@@ -509,6 +511,7 @@ func BuildPrompt(h *store.Host, sc *store.Scan, updates []store.Update, vulns []
 		fmt.Fprintf(&b, "%s (%s; risk %d)\n", line, strings.Join(flags, ", "), u.RiskScore)
 	}
 	writeNotableVulns(&b, vulns)
+	writeExposure(&b, hc)
 	return b.String()
 }
 

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mpreissner/labrat/internal/risk"
 	"github.com/mpreissner/labrat/internal/store"
 )
 
@@ -57,6 +58,11 @@ func TestFingerprintStable(t *testing.T) {
 	}
 	if f := Fingerprint("openai/m", h, &store.Scan{Ecosystem: "Debian:13", FailedServices: []string{"x"}}, []store.Update{a, b}); f == f1 {
 		t.Error("fingerprint ignores failed services")
+	}
+	b.InUse = true
+	exposed := &store.Scan{Ecosystem: "Debian:13", Exposure: risk.HostExposure(risk.HostInput{OS: []risk.Finding{{KEV: true}}}).JSON()}
+	if f := Fingerprint("openai/m", h, exposed, []store.Update{a, b}); f == f1 {
+		t.Error("fingerprint ignores exposure: a review that weighed old exposure would be copied")
 	}
 }
 
@@ -151,7 +157,7 @@ func TestSynthesisAndRules(t *testing.T) {
 	if !RulesApply(h, sc, us, evals) {
 		t.Fatal("rules should apply when all units are low")
 	}
-	r := RulesReview(sc, us, evals)
+	r := RulesReview(sc, us, evals, nil)
 	if r.Risk != "low" || r.Synth != "rules" || len(r.Recommendations) != 2 || len(r.Concerns) != 1 {
 		t.Fatalf("rules review: %+v", r)
 	}
@@ -165,7 +171,7 @@ func TestSynthesisAndRules(t *testing.T) {
 	if RulesApply(h, sc, us, evals) {
 		t.Error("rules applied with a medium unit")
 	}
-	p := BuildSynthesisPrompt(h, sc, us, []*store.UpdateEval{evals[0], low, nil}, nil)
+	p := BuildSynthesisPrompt(h, sc, us, []*store.UpdateEval{evals[0], low, nil}, nil, nil)
 	for _, w := range []string{"p0 1 -> 2: medium. minor bump", "p1 1 -> 2: low. fine", "in use on this host", "not evaluated"} {
 		if !strings.Contains(p, w) {
 			t.Errorf("synthesis prompt missing %q:\n%s", w, p)
@@ -173,5 +179,46 @@ func TestSynthesisAndRules(t *testing.T) {
 	}
 	if strings.Contains(p, "secret-name") {
 		t.Error("synthesis prompt carries the host name")
+	}
+}
+
+func TestExposureInReviews(t *testing.T) {
+	h := &store.Host{Name: "secret-name", Kind: "lxc"}
+	sc := &store.Scan{Ecosystem: "Debian:13"}
+	us := units(1)
+	low := &store.UpdateEval{Risk: "low", Note: "fine"}
+	hc := &HostContext{
+		Exposure: risk.HostExposure(risk.HostInput{
+			OS:            []risk.Finding{{CVSS: 5}},
+			Containers:    []risk.ContainerInput{{Name: "agent", Running: true, Escape: []string{"docker-sock"}, Findings: []risk.Finding{{KEV: true}}}},
+			PrivilegedLXC: true,
+		}),
+		Containers: []ContainerFact{{Name: "agent", Image: "portainer/agent:2", Running: true, Escape: []string{"docker-sock"}, Score: 100, KEV: 1, Unfixed: 1, Outdated: true}},
+	}
+	p := BuildSynthesisPrompt(h, sc, us, []*store.UpdateEval{low}, nil, hc)
+	for _, w := range []string{
+		"Security exposure (rule-based, every source, for context): 100/100 (critical)",
+		"Container image findings (not fixed by these updates): 1 (KEV: 1)",
+		"privileged LXC",
+		"- agent (portainer/agent:2, running): score 100; 1 findings, 1 KEV, 0 fixed in newer packages; escape-prone: docker-sock; a newer image is published under its tag",
+	} {
+		if !strings.Contains(p, w) {
+			t.Errorf("synthesis prompt missing %q:\n%s", w, p)
+		}
+	}
+	if strings.Contains(p, "secret-name") {
+		t.Error("synthesis prompt carries the host name")
+	}
+	if !strings.Contains(synthSystemPrompt, "escape-prone") || !strings.Contains(systemPrompt, "escape-prone") {
+		t.Error("system prompts do not ask about escape-prone containers")
+	}
+
+	r := RulesReview(sc, us, []*store.UpdateEval{low}, hc)
+	if r.Risk != "low" || len(r.Concerns) == 0 || !strings.HasPrefix(r.Concerns[0], "Exposure: ") {
+		t.Errorf("rules review ignores exposure: %+v", r)
+	}
+	quiet := &HostContext{Exposure: risk.HostExposure(risk.HostInput{OS: []risk.Finding{{CVSS: 5}}})}
+	if r := RulesReview(sc, us, []*store.UpdateEval{low}, quiet); len(r.Concerns) != 0 {
+		t.Errorf("rules review raises low exposure: %+v", r.Concerns)
 	}
 }

@@ -357,9 +357,88 @@ format. It is shown on the page but does not raise a warning by itself.
 
 ### What "update" means
 
-An update pulls the **same reference** (same tag) and recreates the
-container. labrat never changes a tag (`postgres:16` is never moved to `17`).
-A newer tag that exists is at most shown as information.
+There are two kinds of update:
+
+- **Refresh:** pull the **same reference** (same tag) and recreate. This is
+  what the first container-updates PR built. It only helps floating tags
+  (`16-alpine`, `latest`); a version-pinned tag such as
+  `server:2026.8.5` pulls the same image again.
+- **Version bump** (revision 2, below): move the tag to a newer version by
+  editing the file that sets it, then recreate. The first draft said labrat
+  never edits compose files or `.env`; the owner reversed that on
+  2026-12-31 after the authentik case: its image is pinned by
+  `${AUTHENTIK_TAG:-2026.8.5}`, so a refresh never upgrades it.
+
+### Version bumps (revision 2)
+
+**Detecting newer tags.** For off-the-shelf images whose tag looks like a
+version, labrat lists the repository's tags (`/v2/<repo>/tags/list`, paged
+through `Link`, cached per repository for 24 hours) and keeps only tags with
+the same shape:
+
+- the same number of numeric parts (`2026.8.5` compares with `2026.11.1`,
+  not `2026.11`);
+- the same suffix (`-alpine` stays `-alpine`, `-distroless` stays
+  `-distroless`);
+- no pre-releases (`rc`, `beta`, `alpha`, `dev`, `nightly`).
+
+Each candidate is sorted into one of three groups:
+
+| Group | Rule | Example | Offered as |
+|---|---|---|---|
+| **Patch** | Same release line: every part but the last matches. | `2026.8.5` → `2026.8.7` | A bump. Allowed in bulk. |
+| **Next release** | The next release line after the current one. | `2026.8.x` → `2026.11.1` (the newest patch of that line) | A bump for this container only, never in bulk, with a "read the release notes" confirmation. |
+| **Major** | The first part changes, or the tag has a single part. | `postgres:16-alpine` → `17-alpine` | Information only: "major version available: manual". Never bumped by labrat, because data formats can change (postgres needs `pg_upgrade`). |
+
+A bump moves **at most one release line per job**. Projects such as
+authentik require upgrades in order, so a container two lines behind is
+offered the next line first. The container page shows the current tag, the
+newest patch, the next release and any major version, with a link to the
+image's release notes when it has an `org.opencontainers.image.source`
+label that points to GitHub.
+
+**Finding where the tag is set.** The compose file's `image:` line for the
+service decides:
+
+| `image:` value | labrat edits |
+|---|---|
+| A literal: `repo:2026.8.5` | That line in the compose file. |
+| A variable that `.env` in the project directory sets: `${AUTHENTIK_TAG}` with `AUTHENTIK_TAG=2026.8.5` | That line in `.env`. |
+| A variable with a default that `.env` does not set: `${AUTHENTIK_TAG:-2026.8.5}` | A new `AUTHENTIK_TAG=<new>` line appended to `.env`, which is the vendor's documented method. The compose default is left alone. |
+| Anything else: a tag from the shell environment, an `--env-file` labrat cannot see, a nested or computed variable | Nothing. "Manual: the tag is set outside files labrat can edit." |
+
+Every service whose image comes from the same literal or variable moves
+together (authentik's `server` and `worker`), and the job includes all of
+them even if only one was selected.
+
+**Execution** (job kind `container-bump`, in the same runner as
+`container-update`):
+
+1. **Preflight:** as for a refresh, plus checks that the file to edit is a
+   regular, writable file and that `docker compose config --images` now
+   resolves to the current tag.
+2. **Snapshot** the guest. It cannot be skipped for a next-release bump.
+3. Back the file up beside itself as `<file>.labrat-<job id>`. Change only
+   the tag token (or append the one `.env` line), keeping everything else
+   byte for byte, and write the diff to the job log.
+4. Run `docker compose config --images` again. If the affected services do
+   not resolve to the new reference, restore the backup and fail, with
+   nothing recreated.
+5. `docker compose … up -d --pull always --no-deps S…` for the affected
+   services, then the same health wait (3 minutes, degraded on failure) and
+   rescan as a refresh.
+
+**Rollback:** `container-rollback` restores the backup file and runs
+`up -d --no-deps` with the old image, which is still present because old
+images are not pruned. For anything that migrates its database on start
+(identity providers and stateful images, as listed under Update risk), the
+button says that the guest snapshot is the safe rollback, and the
+file-restore rollback needs a second confirmation.
+
+**What labrat does not do:** download a vendor's new compose file or merge
+other changes into it. A bump changes only the tag. If the vendor's compose
+file changed in other ways, that is for the user to bring across; the
+release-notes link is where to look.
 
 ### Eligibility
 
@@ -390,6 +469,8 @@ Each container update gets an update-risk score through the same
 | Stateful image (postgres, mysql, mariadb, mongo, redis, valkey, elasticsearch, opensearch, influxdb, clickhouse, etcd, consul, vault, minio, rabbitmq, kafka, zookeeper) | +20 |
 | Stateful image **and** the `latest` tag | +30 more, and the update is excluded from bulk actions |
 | The host's reverse proxy or identity provider (image matches traefik, nginx-proxy-manager, caddy, authentik, keycloak, authelia) | +10, with the reason "other services depend on this" |
+| Version bump: patch | +20 |
+| Version bump: next release | +40, never in bulk |
 | Escape-prone (from §1) | a reason only, with no score |
 
 The stateful and dependent lists are constants, matched on the repository
@@ -479,6 +560,11 @@ Added at the user's request, to clean up orphaned leftovers.
   `{from_job}`.
 - Exclusions are listed under Settings → Containers with an *Include*
   button, and toggled from the container page.
+- Revision 2: containers gain `tag_patch`, `tag_next`, `tag_major` (the
+  newest tag in each group, empty when none) and `tag_source` (`literal`,
+  `env`, `default` or `manual`, with the file path). A registry tag cache
+  table holds `(repo, tags JSON, fetched_at)`. A container-bump job stores
+  `{file, backup, var, old_tag, new_tag, services}` for rollback.
 
 ---
 
@@ -499,6 +585,12 @@ Added at the user's request, to clean up orphaned leftovers.
   are spliced in; a fake-remote test of preflight, snapshot, pull and up,
   health degraded, then rollback; web tests for the button states and the
   patch-set checkbox.
+- **§3 revision 2:** tag-shape and grouping tests (suffixes, pre-releases,
+  calendar versions, single-part tags as major, one line at a time);
+  tag-source tests for a literal, a `.env` variable, a compose default and a
+  shell variable (manual); edit tests showing that only the tag token
+  changes and that a failed `config --images` check restores the backup; a
+  fake-remote test of bump, health and file-restore rollback.
 
 ## Later
 

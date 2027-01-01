@@ -47,27 +47,72 @@ them in the UI.
 The UI is server-rendered (htmx, no build step) and works on phones. Every action is also available
 through a JSON API at `/api/v1/`, for scripts or a future mobile app.
 
-## Quick start (Docker)
+## Install
+
+Releases publish a multi-arch image (`linux/amd64`, `linux/arm64`) to
+`ghcr.io/mpreissner/labrat`, tagged with the version (`0.1.0`), the minor line (`0.1`) and `latest`.
+Static binaries for both architectures are attached to each
+[GitHub release](https://github.com/mpreissner/labrat/releases).
+
+The image runs as uid 65532 with a read-only root filesystem. Its only state is the `/data` volume:
+the database, the SSH key and the trivy database.
+
+### Docker or podman compose (Docker Engine, Docker Desktop)
 
 ```sh
-cp .env.example .env    # fill in the Proxmox URL and token
-docker compose up -d --build
+curl -O https://raw.githubusercontent.com/mpreissner/labrat/main/deploy/compose.yaml
+curl -o .env https://raw.githubusercontent.com/mpreissner/labrat/main/.env.example
+$EDITOR .env            # the Proxmox URL and token
+docker compose up -d
 docker compose logs labrat | grep -E 'password|SSH public key'
 ```
 
-Open `http://<host>:8080`. If you didn't set `LABRAT_ADMIN_PASSWORD`, labrat prints a generated
-admin password in the log on first start. Change it under **Settings**.
+### Podman quadlet (for example, in an LXC)
 
-### LXC or bare metal (systemd)
+labrat runs well in a small unprivileged Debian 13 LXC with **nesting** enabled (Options → Features).
+Run podman rootful inside it: the LXC is already the user-namespace boundary, and rootless podman
+nested inside an unprivileged LXC runs out of subordinate ids.
 
 ```sh
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(git describe --tags --always)" -o labrat ./cmd/labrat
-install -m 0755 labrat /usr/local/bin/labrat
+apt install podman
+install -d -m 0700 /etc/labrat
+curl -o /etc/labrat/labrat.env https://raw.githubusercontent.com/mpreissner/labrat/main/.env.example
+chmod 0600 /etc/labrat/labrat.env && $EDITOR /etc/labrat/labrat.env
+curl -o /etc/containers/systemd/labrat.container \
+  https://raw.githubusercontent.com/mpreissner/labrat/main/deploy/labrat.container
+systemctl daemon-reload && systemctl start labrat
+journalctl -u labrat | grep -E 'password|SSH public key'
+```
+
+The quadlet pins the `0.1` line and sets `AutoUpdate=registry`. Run `systemctl enable --now
+podman-auto-update.timer` to pick up patch releases automatically.
+
+### Volumes and ownership
+
+A **named volume** needs no setup: Docker and podman copy the image's `/data`, owned by 65532, into a
+new volume. For a **bind-mounted directory**, run `chown 65532:65532 <dir>` first. With **rootless
+podman**, add `:U` to the volume (`-v ./data:/data:U`).
+
+First start: open `http://<host>:8080`. If you didn't set `LABRAT_ADMIN_PASSWORD`, labrat prints a
+generated admin password in the log. Change it under **Settings**.
+
+### Bare metal (systemd)
+
+```sh
+curl -LO https://github.com/mpreissner/labrat/releases/latest/download/labrat-linux-amd64
+install -m 0755 labrat-linux-amd64 /usr/local/bin/labrat
 useradd --system --home /var/lib/labrat --shell /usr/sbin/nologin labrat
 install -d -m 0750 /etc/labrat && install -m 0640 -g labrat .env.example /etc/labrat/labrat.env   # then edit it
 install -m 0644 deploy/labrat.service /etc/systemd/system/labrat.service
 systemctl daemon-reload && systemctl enable --now labrat
 ```
+
+Container image matching needs [trivy](https://trivy.dev) on the `PATH` (or `LABRAT_TRIVY`); the image
+includes it.
+
+### From source
+
+`docker compose up -d --build` builds the repository's `docker-compose.yml`, which is for development.
 
 labrat has no TLS of its own. Put it behind a reverse proxy (Caddy, nginx, Traefik) that sets
 `X-Forwarded-Proto: https`, so session cookies are marked `Secure`.
@@ -326,3 +371,15 @@ LABRAT_DATA=./data LABRAT_ADMIN_PASSWORD=devpassword go run ./cmd/labrat
 ```
 
 See [docs/specs/labrat-v1.md](docs/specs/labrat-v1.md) for the design.
+
+### Releasing
+
+Merge `dev` into `main`, then tag the merge commit:
+
+```sh
+git tag -a v0.1.0 -m "labrat 0.1.0" && git push origin v0.1.0
+```
+
+The `Release` workflow runs the tests, pushes the multi-arch image to GHCR with provenance and an
+SBOM, attaches the binaries and creates the GitHub release with generated notes. A tag with a suffix
+(`v0.2.0-rc1`) is published as a pre-release and does not move `latest`.

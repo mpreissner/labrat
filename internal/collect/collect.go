@@ -522,7 +522,7 @@ func ParseImages(lines []string) []Image {
 		im := Image{ID: f[0]}
 		_ = json.Unmarshal([]byte(f[1]), &im.RepoTags)
 		_ = json.Unmarshal([]byte(f[2]), &im.RepoDigests)
-		for len(f) < 7 {
+		for len(f) < 6 {
 			f = append(f, "")
 		}
 		for i := range f {
@@ -530,7 +530,16 @@ func ParseImages(lines []string) []Image {
 				f[i] = ""
 			}
 		}
-		im.Platform, im.Created, im.BaseName, im.BaseDigest = f[3], f[4], f[5], f[6]
+		im.Platform, im.Created = f[3], f[4]
+		// Field 6 is the image config as JSON, a struct or (containerd
+		// image store) a map: either way its labels are under "Labels".
+		var cfg struct {
+			Labels map[string]string `json:"Labels"`
+		}
+		if json.Unmarshal([]byte(f[5]), &cfg) == nil {
+			im.BaseName = cfg.Labels["org.opencontainers.image.base.name"]
+			im.BaseDigest = cfg.Labels["org.opencontainers.image.base.digest"]
+		}
 		out = append(out, im)
 	}
 	return out

@@ -263,8 +263,10 @@ func TestParseContainerCompose(t *testing.T) {
 		"c1\t/web-nginx-1\tnginx:1.27\t" + id + "\trunning\tweb\tnginx\tfalse\t\tbridge\tnull\t\t/srv/web\t/srv/web/compose.yml,/srv/web/override.yml\tfalse\t1\n" +
 		"c2\t/gone-app-1\tredis:7\t" + id + "\texited\tgone\tapp\tfalse\t\tbridge\tnull\t\t/srv/gone\t/srv/gone/compose.yml\t<no value>\t0\n" +
 		"@@SECTION container_images\n" +
-		id + "\t[]\t[]\tlinux/amd64\t2024-06-01T10:00:00Z\tdocker.io/library/alpine:3.20\tsha256:base\n" +
-		"sha256:" + strings.Repeat("c", 64) + "\t[]\t[]\tlinux/amd64\t2024-06-01T10:00:00Z\t<no value>\t\n" +
+		id + "\t[]\t[]\tlinux/amd64\t2024-06-01T10:00:00Z\t{\"Env\":[\"A=b\\tc\"],\"Labels\":{\"org.opencontainers.image.base.name\":\"docker.io/library/alpine:3.20\",\"org.opencontainers.image.base.digest\":\"sha256:base\"}}\n" +
+		// containerd image store: the config is a map with no Labels key.
+		"sha256:" + strings.Repeat("c", 64) + "\t[\"postgres:16-alpine\"]\t[\"postgres@sha256:cc\"]\tlinux/amd64\t2024-06-01T10:00:00Z\t{\"Cmd\":[\"postgres\"]}\n" +
+		"sha256:" + strings.Repeat("d", 64) + "\t[]\t[]\tlinux/amd64\t\tnull\n" +
 		"@@SECTION end\n"
 	r := Parse(out)
 	if len(r.Containers) != 2 {
@@ -281,8 +283,11 @@ func TestParseContainerCompose(t *testing.T) {
 	if im.Created != "2024-06-01T10:00:00Z" || im.BaseName != "docker.io/library/alpine:3.20" || im.BaseDigest != "sha256:base" {
 		t.Errorf("image: %+v", im)
 	}
-	if r.Images[1].BaseName != "" {
-		t.Errorf("no value should be empty: %+v", r.Images[1])
+	if len(r.Images) != 3 {
+		t.Fatalf("images: %+v", r.Images)
+	}
+	if pg := r.Images[1]; pg.BaseName != "" || len(pg.RepoDigests) != 1 || pg.RepoTags[0] != "postgres:16-alpine" {
+		t.Errorf("image without labels: %+v", pg)
 	}
 }
 

@@ -138,7 +138,10 @@ if command -v docker >/dev/null 2>&1; then
     sec container_images
     if [ -n "$ids" ]; then
       imgs=$(docker inspect --format '{{.Image}}' $ids 2>/dev/null | sort -u)
-      [ -n "$imgs" ] && docker image inspect --format "$(printf '{{.Id}}\t{{json .RepoTags}}\t{{json .RepoDigests}}\t{{.Os}}/{{.Architecture}}\t{{.Created}}\t{{with .Config}}{{index .Labels "org.opencontainers.image.base.name"}}{{end}}\t{{with .Config}}{{index .Labels "org.opencontainers.image.base.digest"}}{{end}}')" $imgs 2>/dev/null
+      # The image config is printed whole and read by labrat: with the
+      # containerd image store it is a map, and indexing a label it lacks
+      # makes docker drop the image's whole line.
+      [ -n "$imgs" ] && docker image inspect --format "$(printf '{{.Id}}\t{{json .RepoTags}}\t{{json .RepoDigests}}\t{{.Os}}/{{.Architecture}}\t{{.Created}}\t{{json .Config}}')" $imgs 2>/dev/null
     fi
   else
     echo "@@ERR docker is installed but its daemon is not reachable"

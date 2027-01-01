@@ -2,7 +2,7 @@
 
 Status: approved 2026-12-31; §1 exposure revised the same day from a 0–100
 scale to expected exploitable vulnerabilities. §2 revised 2027-01-01 after
-sampling the prod hosts (draft, awaiting approval). The owner's decisions on draft 1 are
+sampling the prod hosts (approved 2027-01-01). The owner's decisions on draft 1 are
 folded in:
 
 - Risk rolls up from the lowest level (package, venv, image) through

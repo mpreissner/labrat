@@ -63,7 +63,8 @@
   }
 
   // ---- tree ----
-  function markTree() {
+  // scroll: bring the selection into view (navigation), not on a refresh.
+  function markTree(scroll) {
     var tree = document.getElementById("tree");
     if (!tree) return;
     var path = location.pathname, best = null, bestLen = -1;
@@ -80,7 +81,7 @@
       for (var d = best.parentElement.closest("details"); d; d = d.parentElement.closest("details")) {
         if (d.querySelector(":scope > summary") !== best.parentElement) d.open = true;
       }
-      best.scrollIntoView({ block: "nearest" });
+      if (scroll !== false) best.scrollIntoView({ block: "nearest" });
     }
   }
   function openState() {
@@ -238,10 +239,21 @@
     var d = e.detail.target;
     if (d && d.id === "patchdialog" && !d.open) d.showModal();
   });
+  // The tree is its own scroll box and a refresh replaces it: keep the
+  // position across the swap.
+  var treeScroll = null;
+  document.addEventListener("htmx:beforeSwap", function (e) {
+    var t = e.detail.target;
+    if (t && t.id === "tree") treeScroll = t.scrollTop;
+  });
   document.addEventListener("htmx:afterSettle", function (e) {
     var el = e.detail.elt;
     if (!el) return;
-    if (el.id === "tree") { restoreTree(); markTree(); }
+    if (el.id === "tree") {
+      restoreTree();
+      markTree(false);
+      if (treeScroll !== null) { el.scrollTop = treeScroll; treeScroll = null; }
+    }
     if (el.id === "tasks") watchTasks();
     if (el.id === "workspace") { markTree(); openJobFromWorkspace(); navMark(); }
     stickLog();

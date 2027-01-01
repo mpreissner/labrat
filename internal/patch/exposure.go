@@ -1,0 +1,225 @@
+package patch
+
+import (
+	"context"
+	"log/slog"
+	"sort"
+
+	"github.com/mpreissner/labrat/internal/collect"
+	"github.com/mpreissner/labrat/internal/containers"
+	"github.com/mpreissner/labrat/internal/llm"
+	"github.com/mpreissner/labrat/internal/risk"
+	"github.com/mpreissner/labrat/internal/store"
+)
+
+// severityCVSS stands in for a missing CVSS score.
+func severityCVSS(sev string) float64 {
+	switch sev {
+	case "critical":
+		return 9
+	case "high":
+		return 7
+	case "medium":
+		return 4
+	case "low":
+		return 1
+	}
+	return 0
+}
+
+// imageFindings loads an image's findings once per call of ScanExposure.
+type imageFindings map[string][]risk.Finding
+
+func (m imageFindings) get(ctx context.Context, st *store.Store, imageID string) ([]risk.Finding, error) {
+	if f, ok := m[imageID]; ok {
+		return f, nil
+	}
+	vs, err := st.ImageVulns(ctx, imageID)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]int{}
+	var out []risk.Finding
+	for _, v := range vs {
+		f := risk.Finding{CVSS: v.CVSSScore, EPSS: v.EPSS, KEV: v.KEV, Fixable: v.Fixed != ""}
+		if f.CVSS == 0 {
+			f.CVSS = severityCVSS(v.Severity)
+		}
+		// one finding per vulnerability: an image often carries the same
+		// CVE in several packages; keep the worst view of it.
+		if i, ok := seen[v.VulnID]; ok {
+			o := &out[i]
+			o.CVSS, o.EPSS = max(o.CVSS, f.CVSS), max(o.EPSS, f.EPSS)
+			o.KEV = o.KEV || f.KEV
+			o.Fixable = o.Fixable || f.Fixable
+			continue
+		}
+		seen[v.VulnID] = len(out)
+		out = append(out, f)
+	}
+	m[imageID] = out
+	return out, nil
+}
+
+// ScanExposure computes a scan's exposure from what is stored for it: OS
+// package vulnerabilities, its containers' image vulnerabilities and runtime
+// settings, and whether it is a privileged LXC.
+func ScanExposure(ctx context.Context, st *store.Store, scanID int64) (risk.Exposure, error) {
+	return scanExposure(ctx, st, scanID, imageFindings{})
+}
+
+func scanExposure(ctx context.Context, st *store.Store, scanID int64, imgs imageFindings) (risk.Exposure, error) {
+	sc, err := st.Scan(ctx, scanID)
+	if err != nil {
+		return risk.Exposure{}, err
+	}
+	var in risk.HostInput
+	in.PrivilegedLXC = sc.Privileged
+	vulns, err := st.ScanVulns(ctx, scanID)
+	if err != nil {
+		return risk.Exposure{}, err
+	}
+	for _, v := range vulns {
+		f := risk.Finding{CVSS: v.CVSSScore, EPSS: v.EPSS, KEV: v.KEV, Fixable: v.Status == "fixed"}
+		if f.CVSS == 0 {
+			f.CVSS = severityCVSS(v.Severity)
+		}
+		in.OS = append(in.OS, f)
+	}
+	cs, err := st.Containers(ctx, scanID)
+	if err != nil {
+		return risk.Exposure{}, err
+	}
+	for _, c := range cs {
+		fs, err := imgs.get(ctx, st, c.ImageID)
+		if err != nil {
+			return risk.Exposure{}, err
+		}
+		in.Containers = append(in.Containers, risk.ContainerInput{
+			Name: c.Name, Running: c.State == "running", Escape: c.Escape, Findings: fs,
+		})
+	}
+	return risk.HostExposure(in), nil
+}
+
+// refreshExposure recomputes and stores the exposure of scanID and of every
+// current host scan that runs one of the given images, whose findings the
+// scan may just have changed.
+func (r *Runner) refreshExposure(ctx context.Context, jobID, scanID int64, cr *collect.Result) {
+	ctx = context.WithoutCancel(ctx)
+	ids := []int64{scanID}
+	if cr != nil && len(cr.Containers) > 0 {
+		imageIDs := make([]string, 0, len(cr.Containers))
+		for _, c := range cr.Containers {
+			imageIDs = append(imageIDs, c.ImageID)
+		}
+		others, err := r.Store.ScansUsingImages(ctx, imageIDs)
+		if err != nil {
+			r.logf(ctx, jobID, "warning: exposure: %s", err)
+		}
+		for _, id := range others {
+			if id != scanID {
+				ids = append(ids, id)
+			}
+		}
+	}
+	imgs := imageFindings{}
+	for _, id := range ids {
+		e, err := r.storeExposure(ctx, id, imgs)
+		if err != nil {
+			r.logf(ctx, jobID, "warning: exposure: %s", err)
+			continue
+		}
+		if id == scanID {
+			r.logf(ctx, jobID, "exposure ≈%s likely exploitable (%s)", risk.FormatExpected(e.Expected), e.Band)
+		}
+	}
+}
+
+func (r *Runner) storeExposure(ctx context.Context, scanID int64, imgs imageFindings) (risk.Exposure, error) {
+	e, err := scanExposure(ctx, r.Store, scanID, imgs)
+	if err != nil {
+		return e, err
+	}
+	return e, r.Store.SetScanExposure(ctx, scanID, e.Expected, e.Band, e.JSON())
+}
+
+// RefreshAllExposure recomputes the exposure of every host's last scan: at
+// startup (scans from before exposure existed carry none) and after the KEV
+// catalog changes.
+func (r *Runner) RefreshAllExposure(ctx context.Context) {
+	hosts, err := r.Store.Hosts(ctx)
+	if err != nil {
+		slog.Warn("exposure refresh", "err", err)
+		return
+	}
+	imgs := imageFindings{}
+	n := 0
+	for _, h := range hosts {
+		if h.LastScanID == 0 {
+			continue
+		}
+		if _, err := r.storeExposure(ctx, h.LastScanID, imgs); err != nil {
+			slog.Warn("exposure refresh", "host", h.Name, "err", err)
+			continue
+		}
+		n++
+	}
+	slog.Info("exposure refreshed", "scans", n)
+}
+
+// hostContext gathers what a review weighs about a host's exposure: the
+// stored exposure and its containers with findings, worst first.
+func (r *Runner) hostContext(ctx context.Context, sc *store.Scan) *llm.HostContext {
+	hc := &llm.HostContext{Exposure: risk.ParseExposure(sc.Exposure)}
+	cs, err := r.Store.Containers(ctx, sc.ID)
+	if err != nil {
+		return hc
+	}
+	imgs := imageFindings{}
+	for _, c := range cs {
+		fs, err := imgs.get(ctx, r.Store, c.ImageID)
+		if err != nil || len(fs) == 0 {
+			continue
+		}
+		in := risk.ContainerInput{Name: c.Name, Running: c.State == "running", Escape: c.Escape, Findings: fs}
+		f := llm.ContainerFact{
+			Name: c.Name, Image: c.ImageRef, Running: in.Running, Escape: c.Escape, Value: risk.ContainerValue(in),
+			Outdated: c.UpdateStatus == containers.StatusOutdated,
+		}
+		for _, x := range fs {
+			if x.Fixable {
+				f.Fixable++
+			} else {
+				f.Unfixed++
+			}
+			if x.KEV {
+				f.KEV++
+			}
+		}
+		hc.Containers = append(hc.Containers, f)
+	}
+	sort.SliceStable(hc.Containers, func(a, b int) bool { return hc.Containers[a].Value.Expected > hc.Containers[b].Value.Expected })
+	return hc
+}
+
+// ContainerScorer scores containers for display, loading each image's
+// findings once. It is not safe for concurrent use.
+type ContainerScorer struct {
+	st   *store.Store
+	imgs imageFindings
+}
+
+func NewContainerScorer(st *store.Store) *ContainerScorer {
+	return &ContainerScorer{st: st, imgs: imageFindings{}}
+}
+
+// Value returns c's exposure; zero when its image has no findings or they
+// cannot be read.
+func (s *ContainerScorer) Value(ctx context.Context, c store.Container) risk.Value {
+	fs, err := s.imgs.get(ctx, s.st, c.ImageID)
+	if err != nil {
+		return risk.Value{}
+	}
+	return risk.ContainerValue(risk.ContainerInput{Name: c.Name, Running: c.State == "running", Escape: c.Escape, Findings: fs})
+}

@@ -1,0 +1,27 @@
+# labrat from the published image (Docker Engine, Docker Desktop or
+# podman compose). For development, the repository's docker-compose.yml
+# builds from source instead.
+#
+#   curl -O https://raw.githubusercontent.com/mpreissner/labrat/main/deploy/compose.yaml
+#   curl -o .env https://raw.githubusercontent.com/mpreissner/labrat/main/.env.example
+#   # fill in .env (the Proxmox URL and token), then:
+#   docker compose up -d
+services:
+  labrat:
+    image: ghcr.io/mpreissner/labrat:${LABRAT_TAG:-0.1}
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file: .env
+    volumes:
+      - labrat-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  labrat-data:

@@ -1,0 +1,51 @@
+{{define "layout"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="htmx-config" content='{"includeIndicatorStyles":false,"historyCacheSize":0,"refreshOnHistoryMiss":true}'>
+<title>{{.Title}} · labrat</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/htmx.min.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body class="console">
+<header class="top">
+  <button class="icon tree-toggle" type="button" data-toggle-tree aria-label="Resources">☰</button>
+  <a class="brand" href="/" title="labrat {{.Version}}">labrat</a>
+  <nav hx-boost="true" hx-target="#workspace" hx-swap="outerHTML">
+    <a href="/" {{if eq .Path "/"}}class="on"{{end}}>Datacenter</a>
+    <a href="/jobs" {{if eq .Path "/jobs"}}class="on"{{end}}>Tasks</a>
+  </nav>
+  <span class="spacer"></span>
+  <button class="icon" type="button" data-theme-toggle aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
+  <a class="icon" href="/settings" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML" aria-label="Settings" title="Settings"><svg class="ic"><use href="/static/icons.svg#gear"/></svg></a>
+  <form method="post" action="/logout" class="inline" hx-boost="false"><button class="link">Sign out</button></form>
+</header>
+<aside class="side">
+  <input type="search" class="tree-filter" placeholder="Filter" aria-label="Filter resources" data-tree-filter>
+  {{template "tree" .}}
+</aside>
+<div class="split-v" data-split="tree-w" role="separator" aria-orientation="vertical" tabindex="0"></div>
+{{template "workspace" .}}
+<div class="split-h" data-split="tasks-h" role="separator" aria-orientation="horizontal" tabindex="0" title="Drag to resize, double-click to collapse"></div>
+{{template "tasks" .}}
+<dialog id="patchdialog" class="modal"></dialog>
+<dialog id="jobdialog" class="modal wide">
+  <div class="modal-head"><span></span><button type="button" class="icon" data-close-dialog aria-label="Close">✕</button></div>
+  <div id="jobdialog-body"></div>
+</dialog>
+<div id="toasts" aria-live="polite"></div>
+</body>
+</html>{{end}}
+
+{{define "boosted"}}<title>{{.Title}} · labrat</title>
+{{template "workspace" .}}{{end}}
+
+{{define "workspace"}}<main id="workspace" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML" {{with .OpenJob}}data-open-job="{{.}}"{{end}}>
+{{with .Msg}}<div class="flash ok">{{.}}</div>{{end}}
+{{with .Err}}<div class="flash err">{{.}}</div>{{end}}
+{{template "content" .}}
+</main>{{end}}
+
+{{define "tabs"}}<nav class="tabs" role="tablist">{{range .Tabs}}<a href="?tab={{.ID}}" role="tab" {{if eq .ID $.Tab}}class="on" aria-selected="true"{{end}}>{{.Label}}{{if .Count}} <span class="count">{{.Count}}</span>{{end}}</a>{{end}}</nav>{{end}}

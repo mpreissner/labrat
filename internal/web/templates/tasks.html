@@ -1,0 +1,33 @@
+{{define "tasks"}}{{with .Tasks}}<section id="tasks" hx-get="/fragments/tasks" hx-trigger="load delay:{{.Poll}}s, refresh-tasks from:body" hx-target="this" hx-swap="outerHTML" data-active="{{.Active}}">
+<div class="tasks-scroll">
+<table class="grid tasks" role="grid">
+<thead><tr><th>Start</th><th>End</th><th>Host</th><th>Kind</th><th>Status</th><th>Took</th><th class="wrap">Detail</th></tr></thead>
+<tbody>{{range .Jobs}}<tr data-job="{{.ID}}" data-status="{{.Status}}" data-host="{{or .HostName .HostID}}" data-kind="{{.Kind}}" tabindex="0" role="row">
+  <td>{{clock (or .StartedAt .CreatedAt)}}</td>
+  <td>{{clock .FinishedAt}}</td>
+  <td>{{or .HostName .HostID}}</td>
+  <td>{{.Kind}}{{with optsummary .Options}} <span class="muted">({{.}})</span>{{end}}</td>
+  <td>{{template "status" .Status}}</td>
+  <td>{{dur .StartedAt .FinishedAt}}</td>
+  <td class="wrap muted">{{if eq .Status "queued"}}{{with index $.Tasks.Waiting .ID}}waiting for {{.}}{{end}}{{else}}{{.Error}}{{end}}</td>
+</tr>{{else}}<tr><td colspan="7" class="muted">No tasks yet.</td></tr>{{end}}</tbody>
+</table>
+</div>
+</section>{{end}}{{end}}
+
+{{define "joblog"}}
+<div id="joblog" {{if not .Job.Done}}hx-get="/jobs/{{.Job.ID}}/log" hx-trigger="every 2s" hx-target="this" hx-swap="outerHTML"{{end}}>
+  <h2>#{{.Job.ID}} {{.Job.Kind}}{{with optsummary .Job.Options}} <span class="muted small">({{.}})</span>{{end}} · <a href="{{hostURL .Job.HostID}}" data-close-dialog>{{or .Job.HostName .Job.HostID}}</a></h2>
+  <dl class="facts">
+    <div><dt>Status</dt><dd>{{template "status" .Job.Status}}</dd></div>
+    <div><dt>Created</dt><dd>{{ts .Job.CreatedAt}}</dd></div>
+    <div><dt>Started</dt><dd>{{ts .Job.StartedAt}}</dd></div>
+    <div><dt>Finished</dt><dd>{{ts .Job.FinishedAt}}</dd></div>
+    {{with .Job.Snapshot}}<div><dt>Snapshot</dt><dd><code>{{.}}</code></dd></div>{{end}}
+  </dl>
+  {{with .Job.Error}}<div class="flash {{if eq $.Job.Status "degraded"}}warn{{else}}err{{end}}">{{.}}</div>{{end}}
+  {{if .CanRollBack}}<form method="post" action="/hosts/{{.Job.HostID}}/containers-rollback" class="{{if .RestoreConfirm}}stack{{else}}inline{{end}}" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML" hx-confirm="{{if eq .Job.Kind "container-bump"}}Restore the files this bump changed and recreate those containers on the old tag?{{else}}Put back the images this update replaced and recreate those containers?{{end}}"><input type="hidden" name="from_job" value="{{.Job.ID}}">{{with .RestoreConfirm}}<p class="warnline">{{join . ", "}} may have migrated data the old version cannot read: rolling back to the job's guest snapshot is the safe way back.</p><label class="check"><input type="checkbox" name="confirm_restore" value="1" required> restore the files anyway</label>{{end}}<button class="danger">Roll back containers</button></form>{{end}}
+  <pre class="log">{{range .Logs}}<span class="t">{{ts .TS}}</span> {{.Line}}
+{{else}}waiting for worker…{{end}}</pre>
+</div>
+{{end}}

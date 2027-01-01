@@ -191,6 +191,16 @@ API key in `LABRAT_LLM_API_KEY` or `ANTHROPIC_API_KEY`.
 The API key is optional. labrat asks for JSON output and retries without `response_format` for servers
 that don't support it. `<think>` blocks from reasoning models are ignored.
 
+**Thinking** is off by default for OpenAI-compatible servers: labrat sends `reasoning_effort: "none"`.
+Small local models such as qwen3 can think for many minutes on a batch of updates without producing an
+answer. Choose *server default* or a level to turn thinking back on. A server that rejects the
+parameter is retried without it.
+
+Replies are streamed, so a long answer is not cut off as long as the model keeps producing output,
+thinking included. A call fails after 3 minutes with no output, or after the **call timeout** in Settings
+(15 minutes by default, for both providers). Each reply is capped at 16,000 tokens. In hybrid mode, a
+batch that runs out of tokens is retried in smaller pieces.
+
 ### Review modes
 
 **Hybrid** (the default) keeps model use low on fleets of similar hosts:

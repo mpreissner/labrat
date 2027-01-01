@@ -432,25 +432,27 @@ func (s *Server) jobLogFragment(w http.ResponseWriter, r *http.Request) {
 func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	data := map[string]any{
-		"Title":     "Settings",
-		"PublicKey": s.Remote.PublicKey(),
-		"KEVCount":  s.Store.KEVCount(ctx),
-		"Provider":  s.Store.Setting(ctx, "llm_provider"),
-		"Model":     s.Store.Setting(ctx, "llm_model"),
-		"BaseURL":   s.Store.Setting(ctx, "llm_base_url"),
-		"Effort":    s.Store.Setting(ctx, "llm_effort"),
-		"Auto":      s.Store.Setting(ctx, "llm_auto") == "1",
-		"Mode":      s.Store.Setting(ctx, "llm_mode"),
-		"RulesOff":  s.Store.Setting(ctx, "llm_rules_synth") == "0",
-		"EvalCount": s.Store.CountUpdateEvals(ctx),
-		"KeySet":    s.Store.Setting(ctx, "llm_api_key") != "",
-		"EnvKey":    s.Runner.LLMKeyEnv != "",
-		"Keep":      s.Store.Setting(ctx, "snapshot_keep"),
-		"TokenSet":  s.Store.Setting(ctx, "api_token_hash") != "",
-		"CMode":     s.Runner.ContainerMode(ctx),
-		"TrivyImg":  s.Store.Setting(ctx, "trivy_image"),
-		"TrivyDef":  containers.DefaultTrivyImage,
-		"TrivyOK":   s.Runner.Trivy != nil && s.Runner.Trivy.Available(),
+		"Title":      "Settings",
+		"PublicKey":  s.Remote.PublicKey(),
+		"KEVCount":   s.Store.KEVCount(ctx),
+		"Provider":   s.Store.Setting(ctx, "llm_provider"),
+		"Model":      s.Store.Setting(ctx, "llm_model"),
+		"BaseURL":    s.Store.Setting(ctx, "llm_base_url"),
+		"Effort":     s.Store.Setting(ctx, "llm_effort"),
+		"Reasoning":  s.Store.Setting(ctx, "llm_reasoning"),
+		"LLMTimeout": s.Store.Setting(ctx, "llm_timeout"),
+		"Auto":       s.Store.Setting(ctx, "llm_auto") == "1",
+		"Mode":       s.Store.Setting(ctx, "llm_mode"),
+		"RulesOff":   s.Store.Setting(ctx, "llm_rules_synth") == "0",
+		"EvalCount":  s.Store.CountUpdateEvals(ctx),
+		"KeySet":     s.Store.Setting(ctx, "llm_api_key") != "",
+		"EnvKey":     s.Runner.LLMKeyEnv != "",
+		"Keep":       s.Store.Setting(ctx, "snapshot_keep"),
+		"TokenSet":   s.Store.Setting(ctx, "api_token_hash") != "",
+		"CMode":      s.Runner.ContainerMode(ctx),
+		"TrivyImg":   s.Store.Setting(ctx, "trivy_image"),
+		"TrivyDef":   containers.DefaultTrivyImage,
+		"TrivyOK":    s.Runner.Trivy != nil && s.Runner.Trivy.Available(),
 	}
 	if data["Keep"] == "" {
 		data["Keep"] = "2"
@@ -487,6 +489,18 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 		default:
 			err = errors.New("unknown effort level")
 		}
+		reasoning := r.FormValue("reasoning")
+		switch reasoning {
+		case "", "default", "low", "medium", "high":
+		default:
+			err = errors.New("unknown thinking level")
+		}
+		timeout := strings.TrimSpace(r.FormValue("timeout"))
+		if timeout != "" {
+			if m, e := strconv.Atoi(timeout); e != nil || m < 1 || m > 120 {
+				err = errors.New("call timeout must be 1 to 120 minutes")
+			}
+		}
 		base := strings.TrimRight(strings.TrimSpace(r.FormValue("base_url")), "/")
 		if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
 			err = errors.New("base URL must start with http:// or https://")
@@ -506,7 +520,7 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 			if r.FormValue("rules_synth") == "1" {
 				rules = "1"
 			}
-			for k, v := range map[string]string{"llm_provider": p, "llm_model": strings.TrimSpace(r.FormValue("model")), "llm_base_url": base, "llm_effort": effort, "llm_auto": auto, "llm_mode": mode, "llm_rules_synth": rules} {
+			for k, v := range map[string]string{"llm_provider": p, "llm_model": strings.TrimSpace(r.FormValue("model")), "llm_base_url": base, "llm_effort": effort, "llm_reasoning": reasoning, "llm_timeout": timeout, "llm_auto": auto, "llm_mode": mode, "llm_rules_synth": rules} {
 				if err = set(k, v); err != nil {
 					break
 				}

@@ -33,6 +33,14 @@
         {{range $e := (split "|low|medium|high|xhigh|max")}}<option value="{{$e}}" {{if eq $e $.Effort}}selected{{end}}>{{or $e "default (medium)"}}</option>{{end}}
       </select>
     </label>
+    <label>Thinking (OpenAI-compatible)
+      <select name="reasoning">
+        <option value="" {{if eq .Reasoning ""}}selected{{end}}>off (recommended for small local models)</option>
+        <option value="default" {{if eq .Reasoning "default"}}selected{{end}}>server default</option>
+        {{range $e := (split "low|medium|high")}}<option value="{{$e}}" {{if eq $e $.Reasoning}}selected{{end}}>{{$e}}</option>{{end}}
+      </select>
+    </label>
+    <label>Call timeout (minutes)<input name="timeout" type="number" min="1" max="120" value="{{.LLMTimeout}}" placeholder="15"></label>
     <label>API key<input type="password" name="api_key" autocomplete="off" placeholder="{{if .KeySet}}stored; leave empty to keep{{else if .EnvKey}}using LABRAT_LLM_API_KEY{{else}}not set{{end}}"></label>
     {{if .KeySet}}<label class="check"><input type="checkbox" name="clear_key" value="1"> remove stored key</label>{{end}}
     <label>Review mode

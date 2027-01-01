@@ -66,7 +66,7 @@
   <form method="post" action="/settings/self" class="row">
     <label>labrat runs on
       <select name="self_host">
-        <option value="">detect</option>
+        <option value="" {{if not $.SelfOverride}}selected{{end}}>{{if and .Self.HostID (not .Self.Override)}}detected: {{.SelfName}} ({{.Self.HostID}}){{else}}detect automatically{{end}}</option>
         {{range .SelfHosts}}<option value="{{.ID}}" {{if eq .ID $.SelfOverride}}selected{{end}}>{{.Name}} ({{.ID}})</option>{{end}}
       </select>
     </label>

@@ -48,4 +48,4 @@
 {{template "content" .}}
 </main>{{end}}
 
-{{define "tabs"}}<nav class="tabs" role="tablist">{{range .Tabs}}<a href="?tab={{.ID}}" role="tab" {{if eq .ID $.Tab}}class="on" aria-selected="true"{{end}}>{{.Label}}{{if .Count}} <span class="count">{{.Count}}</span>{{end}}</a>{{end}}</nav>{{end}}
+{{define "tabs"}}<nav class="tabs" role="tablist">{{range .Tabs}}<a href="{{if $.TabHrefs}}{{index $.TabHrefs .ID}}{{else}}?tab={{.ID}}{{end}}" role="tab" {{if eq .ID $.Tab}}class="on" aria-selected="true"{{end}}>{{.Label}}{{if .Count}} <span class="count">{{.Count}}</span>{{end}}</a>{{end}}</nav>{{end}}

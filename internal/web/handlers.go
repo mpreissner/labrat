@@ -182,6 +182,9 @@ func (s *Server) datacenter(w http.ResponseWriter, r *http.Request, hosts, scope
 	data := map[string]any{
 		"Title": "Datacenter", "Tabs": tabs, "Tab": sel, "Hosts": scoped, "Other": other, "T": t,
 		"PVE": s.PVE != nil, "OpenJob": openJob,
+		// absolute links: the same tabs show on / and on /jobs, where a bare
+		// ?tab= would stay on the Tasks tab.
+		"TabHrefs": map[string]string{"summary": "/", "hosts": "/?tab=hosts", "vulns": "/?tab=vulns", "tasks": "/jobs"},
 	}
 	switch sel {
 	case "summary":

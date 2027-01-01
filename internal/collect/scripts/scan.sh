@@ -112,13 +112,17 @@ elif command -v rc-status >/dev/null 2>&1; then
   rc-status -s 2>/dev/null | awk '/started/ {print $1}'
 fi
 
+# The uid map tells a privileged LXC (identity map) from an unprivileged one.
+sec uidmap
+cat /proc/self/uid_map 2>/dev/null
+
 # Containers: docker only for now. Errors go on @@ERR lines.
 if command -v docker >/dev/null 2>&1; then
   sec containers
   if docker info >/dev/null 2>&1; then
     ids=$(docker ps -aq --no-trunc 2>/dev/null)
     if [ -n "$ids" ]; then
-      docker inspect --format "$(printf '{{.Id}}\t{{.Name}}\t{{.Config.Image}}\t{{.Image}}\t{{.State.Status}}\t{{index .Config.Labels "com.docker.compose.project"}}\t{{index .Config.Labels "com.docker.compose.service"}}')" $ids 2>/dev/null
+      docker inspect --format "$(printf '{{.Id}}\t{{.Name}}\t{{.Config.Image}}\t{{.Image}}\t{{.State.Status}}\t{{index .Config.Labels "com.docker.compose.project"}}\t{{index .Config.Labels "com.docker.compose.service"}}\t{{.HostConfig.Privileged}}\t{{.HostConfig.PidMode}}\t{{.HostConfig.NetworkMode}}\t{{json .HostConfig.CapAdd}}\t{{range .Mounts}}{{.Source}} {{end}}')" $ids 2>/dev/null
     fi
     sec container_images
     if [ -n "$ids" ]; then

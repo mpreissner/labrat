@@ -48,7 +48,7 @@ func TestAssess(t *testing.T) {
 		t.Errorf("kernel major: %+v", k)
 	}
 	db := Assess(collect.Update{Name: "postgresql-15", Installed: "15.8-1", Candidate: "16.4-1", Action: "upgrade"}, map[string]bool{"postgresql-15": true}, false)
-	if db.Score != 40+25+15 || Band(db.Score) != "high" {
+	if db.Score != 40+25+15 || Band(db.Score) != "critical" {
 		t.Errorf("db major: %+v", db)
 	}
 	low := Assess(collect.Update{Name: "vim", Installed: "9.0-1", Candidate: "9.0-2", Action: "upgrade"}, nil, false)

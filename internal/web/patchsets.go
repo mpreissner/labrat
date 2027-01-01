@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mpreissner/labrat/internal/patch"
+	"github.com/mpreissner/labrat/internal/risk"
 	"github.com/mpreissner/labrat/internal/store"
 )
 
@@ -63,15 +64,7 @@ type patchPlan struct {
 	UpToDate int        `json:"up_to_date"`
 }
 
-func riskBand(score int) string {
-	switch {
-	case score >= 55:
-		return "high"
-	case score >= 25:
-		return "medium"
-	}
-	return "low"
-}
+func riskBand(score int) string { return risk.Band(score) }
 
 // patchPlan works out which hosts a fleet apply of set would touch.
 // patchPlan builds the fleet plan for set. A non-empty node limits it to

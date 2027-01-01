@@ -61,6 +61,8 @@ i.dot.up{background:var(--ok)}i.dot.down{background:transparent;border:1px solid
 i.flag{width:8px;height:8px;border-radius:2px;flex:none}
 i.flag.kev{background:var(--bad)}i.flag.warn{background:var(--warn)}i.flag.info{background:var(--muted)}
 i.flag.new{border:1.5px solid var(--muted);background:none}
+i.xdot{width:8px;height:8px;border-radius:50%;flex:none;box-sizing:border-box;border:2px solid var(--muted)}
+i.xdot.x-medium{border-color:var(--warn)}i.xdot.x-high{border-color:var(--bad)}i.xdot.x-critical{border-color:var(--crit);background:var(--crit)}
 i.spin{width:11px;height:11px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite;flex:none}
 @keyframes spin{to{transform:rotate(360deg)}}
 
@@ -111,7 +113,7 @@ table.tasks tbody tr:hover,table.tasks tbody tr:focus{background:var(--sel);outl
 .b-low,.st-ok,.sev-low{background:#dafbe1;color:#116329}
 .b-medium,.st-degraded,.sev-medium{background:#fff8c5;color:#7d4e00}
 .b-high,.st-failed,.st-rolled-back,.sev-high{background:#ffebe9;color:#a40e26}
-.sev-critical{background:var(--crit);color:#fff}
+.b-critical,.sev-critical{background:var(--crit);color:#fff}
 .st-running,.st-queued{background:#ddf4ff;color:#0a3069}
 .b-none,.b-unknown,.st-unsupported,.st-stopped,.st-cancelled{background:var(--chip);color:var(--muted)}
 dl.facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px 16px;margin:12px 0}
@@ -120,6 +122,10 @@ pre.log{background:#0d1117;color:#c9d1d9;padding:12px;border-radius:6px;max-heig
 pre.log .t{color:#6e7681}
 pre.copy{background:var(--chip);padding:10px;border-radius:6px;white-space:pre-wrap;word-break:break-all;user-select:all}
 ul.plain{list-style:none;padding:0;margin:0}ul.plain li{padding:4px 0}
+.cols{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);gap:16px;align-items:start}
+.cols h3:first-child{margin-top:0}
+ol.top{margin:0;padding-left:20px}ol.top li{padding:3px 0}
+ul.reasons{margin:4px 0 0;padding-left:18px}
 details summary{cursor:pointer;font-weight:600}
 dialog.modal{width:min(900px,96vw);max-height:90vh;overflow:auto;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:12px 18px}
 dialog.modal.wide{width:min(1100px,96vw)}
@@ -145,6 +151,7 @@ body:not(.console) main{max-width:1200px;margin:0 auto;padding:16px}
 body:not(.console) footer{text-align:center;color:var(--muted);font-size:12px;padding:24px}
 
 @media (max-width:900px){
+  .cols{grid-template-columns:1fr}
   body.console{grid-template-columns:minmax(0,1fr);grid-template-rows:40px minmax(0,1fr) 5px var(--tasks-h);
     grid-template-areas:"head" "work" "sh" "tasks"}
   body.console:not(.tasks-open){grid-template-rows:40px minmax(0,1fr) 5px 34px}

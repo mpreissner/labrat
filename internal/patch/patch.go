@@ -488,6 +488,8 @@ func (r *Runner) scanInto(ctx context.Context, jobID, scanID int64, h *store.Hos
 	sr := &store.ScanResult{Scan: store.Scan{
 		ID: scanID, HostID: h.ID, Platform: cr.Platform(), OSName: cr.OSName(),
 		PackageCount: len(cr.Packages), RebootRequired: cr.RebootRequired, FailedServices: cr.FailedServices,
+		// An LXC whose root maps to the node's root is privileged.
+		Privileged: h.Kind == "lxc" && cr.IdentityUIDMap,
 	}}
 	if t.Windows && sr.OSName == "" {
 		sr.OSName = "Windows"
@@ -502,7 +504,11 @@ func (r *Runner) scanInto(ctx context.Context, jobID, scanID int64, h *store.Hos
 		sr.Error = "no supported package manager found (apk, apt, dnf/yum, Windows Update)"
 		r.logf(ctx, jobID, "platform %q is unsupported; marking host unsupported", sr.Platform)
 		sr.Warnings = append(sr.Warnings, r.scanContainers(ctx, jobID, scanID, t, cr)...)
-		return cr, r.Store.FinishScan(ctx, sr)
+		if err := r.Store.FinishScan(ctx, sr); err != nil {
+			return cr, err
+		}
+		r.refreshExposure(ctx, jobID, scanID, cr)
+		return cr, nil
 	}
 	if cr.UpdateError != "" {
 		// An empty update list from a crashed package manager is not "fully
@@ -580,6 +586,7 @@ func (r *Runner) scanInto(ctx context.Context, jobID, scanID int64, h *store.Hos
 	if err := r.Store.FinishScan(ctx, sr); err != nil {
 		return nil, err
 	}
+	r.refreshExposure(ctx, jobID, scanID, cr)
 	r.logf(ctx, jobID, "risk %d (%s); %d vulns fixed by updates (%d KEV, max CVSS %.1f), %d still open",
 		sr.RiskScore, sr.RiskBand, sr.VulnFixable, sr.VulnKEV, sr.MaxCVSS, sr.VulnOpen)
 	for _, w := range sr.Warnings {
@@ -1188,7 +1195,7 @@ func (r *Runner) review(ctx context.Context, jobID int64, hostID string, opts Op
 		out, err = r.hybridReview(ctx, jobID, rev, h, updates, vulns)
 	} else {
 		r.logf(ctx, jobID, "requesting review from %s", rev.Name())
-		out, err = llm.ReviewHost(ctx, rev, llm.BuildPrompt(h, h.Scan, updates, vulns))
+		out, err = llm.ReviewHost(ctx, rev, llm.BuildPrompt(h, h.Scan, updates, vulns, r.hostContext(ctx, h.Scan)))
 		if out != nil {
 			out.Mode = "host"
 		}
@@ -1265,14 +1272,15 @@ func (r *Runner) hybridReview(ctx context.Context, jobID int64, rev llm.Reviewer
 		}
 	}
 
+	hc := r.hostContext(ctx, h.Scan)
 	var out *llm.Review
 	if r.Store.Setting(ctx, "llm_rules_synth") != "0" && llm.RulesApply(h, h.Scan, units, evals) {
 		r.logf(ctx, jobID, "every update is low risk; summarised by rule without a model call")
-		out = llm.RulesReview(h.Scan, units, evals)
+		out = llm.RulesReview(h.Scan, units, evals, hc)
 		out.CreatedAt = time.Now().Unix()
 	} else {
 		r.logf(ctx, jobID, "requesting summary from %s", modelKey)
-		out, err = llm.Synthesize(ctx, rev, llm.BuildSynthesisPrompt(h, h.Scan, units, evals, vulns))
+		out, err = llm.Synthesize(ctx, rev, llm.BuildSynthesisPrompt(h, h.Scan, units, evals, vulns, hc))
 		if err != nil {
 			return nil, err
 		}
@@ -1378,6 +1386,7 @@ func (r *Runner) Schedule(ctx context.Context, interval time.Duration) {
 			} else {
 				lastKEV = time.Now()
 				slog.Info("KEV catalog refreshed", "entries", n)
+				r.RefreshAllExposure(ctx)
 			}
 		}
 		if _, err := r.SyncInventory(ctx); err != nil {

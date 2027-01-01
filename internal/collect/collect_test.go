@@ -221,19 +221,27 @@ func TestParseContainers(t *testing.T) {
 	out := "@@SECTION family\napt\n@@SECTION containers\n" +
 		"c2\t/web\tnginx:1.27\t" + id + "\trunning\tsite\tweb\n" +
 		"c1\t/adhoc\tredis\t" + id + "\texited\t<no value>\t<no value>\n" +
+		"c3\t/agent\tportainer/agent\t" + id + "\trunning\t\t\ttrue\thost\thost\t[\"CAP_SYS_ADMIN\"]\t/var/run/docker.sock /data \n" +
+		"c4\t/plain\talpine\t" + id + "\trunning\t\t\tfalse\t\tbridge\tnull\t/srv/x \n" +
 		"garbage line\n" +
 		"@@SECTION container_images\n" +
 		id + "\t[\"nginx:1.27\"]\t[\"nginx@sha256:cc\"]\tlinux/amd64\n" +
 		"@@SECTION end\n"
 	r := Parse(out)
-	if !r.Docker || r.ContainerError != "" || len(r.Containers) != 2 {
+	if !r.Docker || r.ContainerError != "" || len(r.Containers) != 4 {
 		t.Fatalf("got %+v", r)
+	}
+	if ag := r.Containers[1]; ag.Name != "agent" || strings.Join(ag.Escape, ",") != "privileged,pid-host,net-host,docker-sock,cap-sys-admin" {
+		t.Errorf("agent escape: %+v", ag)
+	}
+	if p := r.Containers[2]; p.Name != "plain" || len(p.Escape) != 0 {
+		t.Errorf("plain escape: %+v", p)
 	}
 	a := r.Containers[0]
 	if a.Name != "adhoc" || a.Project != "" || a.State != "exited" {
 		t.Errorf("adhoc: %+v", a)
 	}
-	if w := r.Containers[1]; w.Name != "web" || w.ImageRef != "nginx:1.27" || w.Project != "site" || w.Service != "web" {
+	if w := r.Containers[3]; w.Name != "web" || w.ImageRef != "nginx:1.27" || w.Project != "site" || w.Service != "web" {
 		t.Errorf("web: %+v", w)
 	}
 	if len(r.Images) != 1 || r.Images[0].RepoDigests[0] != "nginx@sha256:cc" || r.Images[0].Platform != "linux/amd64" {
@@ -246,6 +254,18 @@ func TestParseContainers(t *testing.T) {
 	}
 	if r := Parse("@@SECTION end\n"); r.Docker {
 		t.Error("no containers section should not mean docker")
+	}
+}
+
+func TestIdentityUIDMap(t *testing.T) {
+	if !Parse("@@SECTION uidmap\n         0          0 4294967295\n@@SECTION end\n").IdentityUIDMap {
+		t.Error("identity map should be privileged")
+	}
+	if Parse("@@SECTION uidmap\n         0     100000      65536\n@@SECTION end\n").IdentityUIDMap {
+		t.Error("shifted map is unprivileged")
+	}
+	if Parse("@@SECTION end\n").IdentityUIDMap {
+		t.Error("no section")
 	}
 }
 

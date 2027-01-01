@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/mpreissner/labrat/internal/patch"
+	"github.com/mpreissner/labrat/internal/risk"
 	"github.com/mpreissner/labrat/internal/store"
 )
 
@@ -44,7 +46,9 @@ type treeNode struct {
 	Updates int
 	Busy    bool
 	Tip     string
-	Open    bool // default state before the user toggles it
+	Exp     int    // exposure score
+	XBand   string // exposure band; empty when there is none to show
+	Open    bool   // default state before the user toggles it
 	Kids    []*treeNode
 }
 
@@ -74,12 +78,16 @@ func (s *Server) treeData(ctx context.Context) *treeNode {
 		}
 		return n
 	}
+	x := exposureRollup(hosts)
+	root.setExposure(x.Score, x.Band)
+	score := patch.NewContainerScorer(s.Store)
 	oos := &treeNode{Key: "oos", Name: "Out of scope", Icon: "folder", Tip: "Excluded, tagged labrat-ignore, or gone from Proxmox"}
 	for _, h := range hosts {
 		row := hostRow(h, busy[h.ID])
 		if h.Kind == "node" {
 			n := nodeRow(nodeName(h))
 			n.Href, n.State, n.Flag, n.Updates, n.Busy, n.Tip = row.Href, row.State, row.Flag, row.Updates, row.Busy, row.Tip
+			n.Exp, n.XBand = row.Exp, row.XBand // replaced by the node roll-up below
 			continue
 		}
 		if !h.InScope() {
@@ -93,7 +101,9 @@ func (s *Server) treeData(ctx context.Context) *treeNode {
 			}
 			sort.Slice(cs, func(i, j int) bool { return cs[i].Name < cs[j].Name })
 			for _, c := range cs {
-				row.Kids = append(row.Kids, containerRow(h, c))
+				k := containerRow(h, c)
+				k.setExposure(score.Score(ctx, c), "")
+				row.Kids = append(row.Kids, k)
 			}
 		}
 		nodeRow(h.Node).Kids = append(nodeRow(h.Node).Kids, row)
@@ -104,6 +114,9 @@ func (s *Server) treeData(ctx context.Context) *treeNode {
 	}
 	sort.Strings(names)
 	for _, n := range names {
+		if nx, ok := x.Nodes[n]; ok {
+			nodes[n].setExposure(nx.Score, nx.Band)
+		}
 		root.Kids = append(root.Kids, nodes[n])
 	}
 	if len(oos.Kids) > 0 {
@@ -111,6 +124,18 @@ func (s *Server) treeData(ctx context.Context) *treeNode {
 		root.Kids = append(root.Kids, oos)
 	}
 	return root
+}
+
+// setExposure shows score on the row, with band when it is known.
+func (t *treeNode) setExposure(score int, band string) {
+	if score <= 0 {
+		t.Exp, t.XBand = 0, ""
+		return
+	}
+	if band == "" {
+		band = risk.ExposureBand(score)
+	}
+	t.Exp, t.XBand = score, band
 }
 
 func nodeName(h *store.Host) string {
@@ -159,6 +184,9 @@ func hostRow(h *store.Host, busy bool) *treeNode {
 	}
 	if busy {
 		tip = append(tip, "job running")
+	}
+	if h.InScope() && h.Scan != nil {
+		t.setExposure(h.Scan.ExposureScore, h.Scan.ExposureBand)
 	}
 	t.Tip = strings.Join(tip, " · ")
 	return t
@@ -265,45 +293,113 @@ func pickTab(r *http.Request, tabs []tab) string {
 const maxRollup = 500
 
 type rollHost struct {
-	ID    string
-	Name  string
-	Fixed bool
+	ID        string
+	Name      string
+	Container string // the container it was found in; empty for OS packages
+	Href      string
+	Fixed     bool
 }
 
 type rollVuln struct {
 	store.Vuln
-	Hosts []rollHost
-	Fixed int // hosts where a pending update fixes it
+	Hosts   []rollHost
+	Fixed   int  // where a pending update, or a newer package in the image, fixes it
+	OS      bool // found in OS packages
+	InImage bool // found in container images
 }
 
-// vulnRollup groups the vulns of every in-scope host's latest scan by vuln:
-// known exploited first, then by CVSS. It returns at most maxRollup rows and
+// Where the datacenter roll-up finds a vulnerability.
+const (
+	srcOS        = "os"
+	srcContainer = "container"
+)
+
+// vulnRollup groups the vulns of every in-scope host's latest scan, OS
+// packages and container images, by vuln: known exploited first, then by
+// CVSS. src limits it to one source. It returns at most maxRollup rows and
 // the number it left out.
-func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host) ([]*rollVuln, int, error) {
+func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string) ([]*rollVuln, int, error) {
 	byID := map[string]*rollVuln{}
+	get := func(v store.Vuln) *rollVuln {
+		rv, ok := byID[v.ID]
+		if !ok {
+			rv = &rollVuln{Vuln: v}
+			rv.Packages = nil
+			byID[v.ID] = rv
+		}
+		return rv
+	}
+	addPkg := func(rv *rollVuln, p string) {
+		if !contains(rv.Packages, p) {
+			rv.Packages = append(rv.Packages, p)
+		}
+	}
 	for _, h := range hosts {
 		if !h.InScope() || h.Scan == nil {
 			continue
 		}
-		vs, err := s.Store.ScanVulns(ctx, h.Scan.ID)
+		if src != srcContainer {
+			vs, err := s.Store.ScanVulns(ctx, h.Scan.ID)
+			if err != nil {
+				return nil, 0, err
+			}
+			for _, v := range vs {
+				rv := get(*v)
+				rv.OS = true
+				if len(rv.CVEs) == 0 {
+					rv.CVEs = v.CVEs // first seen in an image, which lists no aliases
+				}
+				rv.KEV = rv.KEV || v.KEV
+				rv.CVSSScore, rv.EPSS = max(rv.CVSSScore, v.CVSSScore), max(rv.EPSS, v.EPSS)
+				fixed := v.Status == "fixed"
+				rv.Hosts = append(rv.Hosts, rollHost{ID: h.ID, Name: h.Name, Href: "/hosts/" + h.ID + "?tab=vulns", Fixed: fixed})
+				if fixed {
+					rv.Fixed++
+				}
+				for _, p := range v.Packages {
+					addPkg(rv, p)
+				}
+			}
+		}
+		if src == srcOS {
+			continue
+		}
+		cs, err := s.Store.Containers(ctx, h.Scan.ID)
 		if err != nil {
 			return nil, 0, err
 		}
-		for _, v := range vs {
-			rv, ok := byID[v.ID]
-			if !ok {
-				rv = &rollVuln{Vuln: *v}
-				rv.Packages = nil
-				byID[v.ID] = rv
+		for _, c := range cs {
+			ivs, err := s.Store.ImageVulns(ctx, c.ImageID)
+			if err != nil {
+				return nil, 0, err
 			}
-			fixed := v.Status == "fixed"
-			rv.Hosts = append(rv.Hosts, rollHost{ID: h.ID, Name: h.Name, Fixed: fixed})
-			if fixed {
-				rv.Fixed++
-			}
-			for _, p := range v.Packages {
-				if !contains(rv.Packages, p) {
-					rv.Packages = append(rv.Packages, p)
+			seen := map[string]int{} // vuln -> its index in rv.Hosts for this container
+			for _, iv := range ivs {
+				rv := get(store.Vuln{ID: iv.VulnID, Summary: iv.Title, CVSSScore: iv.CVSSScore, Severity: iv.Severity, URL: iv.URL, KEV: iv.KEV, EPSS: iv.EPSS})
+				rv.InImage = true
+				rv.KEV = rv.KEV || iv.KEV
+				rv.CVSSScore, rv.EPSS = max(rv.CVSSScore, iv.CVSSScore), max(rv.EPSS, iv.EPSS)
+				if rv.Summary == "" {
+					rv.Summary = iv.Title
+				}
+				if rv.URL == "" {
+					rv.URL = iv.URL
+				}
+				addPkg(rv, iv.Pkg)
+				fixed := iv.Fixed != ""
+				if i, ok := seen[iv.VulnID]; ok {
+					// the same vuln in another package of this image
+					if fixed && !rv.Hosts[i].Fixed {
+						rv.Hosts[i].Fixed = true
+						rv.Fixed++
+					}
+					continue
+				}
+				seen[iv.VulnID] = len(rv.Hosts)
+				rv.Hosts = append(rv.Hosts, rollHost{ID: h.ID, Name: h.Name, Container: c.Name,
+					Href: "/hosts/" + h.ID + "/containers/" + c.ID, Fixed: fixed})
+				if fixed {
+					rv.Fixed++
 				}
 			}
 		}

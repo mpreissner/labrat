@@ -251,15 +251,17 @@ func assessWindows(u collect.Update) Assessment {
 	return a
 }
 
-// Band maps a score to low / medium / high.
+// Band maps a score to low / medium / high / critical.
 func Band(score int) string {
 	switch {
 	case score < 25:
 		return "low"
 	case score < 55:
 		return "medium"
+	case score < 80:
+		return "high"
 	}
-	return "high"
+	return "critical"
 }
 
 // HostScore combines per-update scores: the worst update, plus 5 for every

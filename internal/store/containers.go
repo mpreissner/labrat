@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -239,6 +240,9 @@ type Container struct {
 	UpdateStatus string `json:"update_status"`
 	RemoteDigest string `json:"remote_digest,omitempty"`
 	UpdateDetail string `json:"update_detail,omitempty"`
+	// Escape lists the runtime settings that let a breakout reach the host:
+	// privileged, pid-host, net-host, docker-sock, cap-sys-admin.
+	Escape []string `json:"escape,omitempty"`
 	// image analysis (on read)
 	ImageOS   string         `json:"image_os,omitempty"`
 	SBOMNote  string         `json:"sbom_note,omitempty"`
@@ -260,9 +264,9 @@ func (s *Store) PutContainers(ctx context.Context, scanID int64, cs []Container)
 	}
 	defer tx.Rollback()
 	for _, c := range cs {
-		_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO containers(scan_id,id,name,image_ref,image_id,state,project,service,update_status,remote_digest,update_detail)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?)`, scanID, c.ID, c.Name, c.ImageRef, c.ImageID, c.State, c.Project, c.Service,
-			c.UpdateStatus, c.RemoteDigest, c.UpdateDetail)
+		_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO containers(scan_id,id,name,image_ref,image_id,state,project,service,update_status,remote_digest,update_detail,escape_flags)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, scanID, c.ID, c.Name, c.ImageRef, c.ImageID, c.State, c.Project, c.Service,
+			c.UpdateStatus, c.RemoteDigest, c.UpdateDetail, strings.Join(c.Escape, ","))
 		if err != nil {
 			return err
 		}
@@ -273,7 +277,7 @@ func (s *Store) PutContainers(ctx context.Context, scanID int64, cs []Container)
 // Containers returns a scan's containers with their images' vulnerability
 // counts, sorted by compose project then name.
 func (s *Store) Containers(ctx context.Context, scanID int64) ([]Container, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT c.id,c.name,c.image_ref,c.image_id,c.state,c.project,c.service,c.update_status,c.remote_digest,c.update_detail,
+	rows, err := s.db.QueryContext(ctx, `SELECT c.id,c.name,c.image_ref,c.image_id,c.state,c.project,c.service,c.update_status,c.remote_digest,c.update_detail,c.escape_flags,
 		COALESCE(i.os,''),COALESCE(i.sbom_note,''),COALESCE(NULLIF(i.match_error,''),i.sbom_error,''),COALESCE(i.matched_at,0)
 		FROM containers c LEFT JOIN container_images i ON i.id=c.image_id WHERE c.scan_id=?`, scanID)
 	if err != nil {
@@ -282,13 +286,17 @@ func (s *Store) Containers(ctx context.Context, scanID int64) ([]Container, erro
 	var out []Container
 	for rows.Next() {
 		var c Container
+		var escape string
 		if err := rows.Scan(&c.ID, &c.Name, &c.ImageRef, &c.ImageID, &c.State, &c.Project, &c.Service, &c.UpdateStatus, &c.RemoteDigest,
-			&c.UpdateDetail, &c.ImageOS, &c.SBOMNote, &c.ScanError, &c.MatchedAt); err != nil {
+			&c.UpdateDetail, &escape, &c.ImageOS, &c.SBOMNote, &c.ScanError, &c.MatchedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		c.Scanned = c.MatchedAt > 0
 		c.Counts = map[string]int{}
+		if escape != "" {
+			c.Escape = strings.Split(escape, ",")
+		}
 		out = append(out, c)
 	}
 	rows.Close()

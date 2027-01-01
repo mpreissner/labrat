@@ -20,6 +20,28 @@
   <div class="tile {{if .T.Failed}}warm{{end}}"><b>{{.T.Failed}}</b><span>failed services</span></div>
   <div class="tile"><b>{{.T.Unscanned}}</b><span>not scanned</span></div>
 </section>
+{{with .X}}{{if .Scanned}}
+<section class="card exposure">
+  <h2>Security exposure {{template "band" .Band}} <span class="muted small">{{.Score}}/100 · rolled up from every host, container and package</span></h2>
+  <div class="cols">
+  <table class="grid compact">
+    <thead><tr><th>Source</th><th>Findings</th><th>Fixable</th><th>Unfixed</th><th>KEV</th><th>Worst</th></tr></thead>
+    <tbody>{{range .Sources}}<tr>
+      <td data-l="Source">{{.Name}}</td>
+      <td data-l="Findings">{{.Total}}</td>
+      <td data-l="Fixable">{{.Fixable}}</td>
+      <td data-l="Unfixed">{{.Unfixed}}</td>
+      <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">{{.KEV}}</span>{{else}}0{{end}}</td>
+      <td data-l="Worst">{{if .Score}}{{.Score}}{{else}}—{{end}}</td>
+    </tr>{{end}}</tbody>
+  </table>
+  {{if .Top}}<div>
+    <h3>Most exposed</h3>
+    <ol class="plain top">{{range .Top}}<li><a href="{{hostURL .ID}}">{{.Name}}</a> {{template "band" .Band}} {{.Score}}{{if .Privileged}} <span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}{{with .Reasons}}<div class="muted small">{{index . 0}}</div>{{end}}</li>{{end}}</ol>
+  </div>{{end}}
+  </div>
+</section>
+{{end}}{{end}}
 {{if .Hosts}}
 <div class="patchbar">
   <button class="danger" hx-get="/patch/security" hx-target="#patchdialog" hx-swap="innerHTML">Apply Security Patches</button>
@@ -48,21 +70,29 @@
 {{else if eq .Tab "vulns"}}
 {{if .Roll}}
 {{with .RollMore}}<p class="muted">Showing the 500 most urgent; {{.}} more not shown. Open a host for its full list.</p>{{end}}
+{{end}}
+<div class="chips">
+  <a href="?tab=vulns" {{if not .Src}}class="on"{{end}}>every source</a>
+  <a href="?tab=vulns&amp;src=os" {{if eq .Src "os"}}class="on"{{end}}>OS packages</a>
+  <a href="?tab=vulns&amp;src=container" {{if eq .Src "container"}}class="on"{{end}}>container images</a>
+</div>
+{{if .Roll}}
 <table class="grid">
-<thead><tr><th>ID</th><th>Score</th><th>KEV</th><th>EPSS</th><th>Hosts</th><th>Fix</th><th>Summary</th></tr></thead>
+<thead><tr><th>ID</th><th>Score</th><th>KEV</th><th>EPSS</th><th>Source</th><th>Where</th><th>Fix</th><th>Summary</th></tr></thead>
 <tbody>
 {{range .Roll}}<tr>
   <td data-l="ID"><a href="{{.URL}}" rel="noopener noreferrer" target="_blank">{{.ID}}</a>{{if .CVEs}}<div class="muted small">{{join .CVEs " "}}</div>{{end}}</td>
   <td data-l="Score">{{if .CVSSScore}}<span class="badge sev-{{sev .CVSSScore}}">{{f1 .CVSSScore}}</span>{{else}}{{or .Severity "—"}}{{end}}</td>
   <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">KEV</span>{{end}}</td>
   <td data-l="EPSS">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
-  <td data-l="Hosts" class="wrap small">{{range $i, $h := .Hosts}}{{if $i}}, {{end}}<a href="{{hostURL $h.ID}}?tab=vulns">{{$h.Name}}</a>{{end}}</td>
-  <td data-l="Fix">{{if eq .Fixed (len .Hosts)}}<span class="badge st-ok">update fixes</span>{{else if .Fixed}}<span class="badge st-degraded">{{.Fixed}} of {{len .Hosts}}</span>{{else}}<span class="badge st-degraded">open</span>{{end}}</td>
+  <td data-l="Source">{{if .OS}}<span class="badge b-none">OS</span>{{end}} {{if .InImage}}<span class="badge b-none">container</span>{{end}}</td>
+  <td data-l="Where" class="wrap small">{{range $i, $h := .Hosts}}{{if $i}}, {{end}}<a href="{{$h.Href}}">{{$h.Name}}{{with $h.Container}}/{{.}}{{end}}</a>{{end}}</td>
+  <td data-l="Fix">{{if eq .Fixed (len .Hosts)}}<span class="badge st-ok">fix available</span>{{else if .Fixed}}<span class="badge st-degraded">{{.Fixed}} of {{len .Hosts}}</span>{{else}}<span class="badge st-degraded">open</span>{{end}}</td>
   <td data-l="Summary" class="wrap small">{{.Summary}}<div class="muted">{{join .Packages ", "}}</div></td>
 </tr>{{end}}
 </tbody>
 </table>
-{{else}}<p class="muted">No known vulnerabilities on scanned hosts.</p>{{end}}
+{{else}}<p class="muted">No known vulnerabilities {{if eq .Src "os"}}in OS packages {{else if eq .Src "container"}}in container images {{end}}on scanned hosts.</p>{{end}}
 
 {{else if eq .Tab "tasks"}}
 <div class="chips">

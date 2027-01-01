@@ -16,6 +16,7 @@ import (
 	"github.com/mpreissner/labrat/internal/llm"
 	"github.com/mpreissner/labrat/internal/patch"
 	"github.com/mpreissner/labrat/internal/pve"
+	"github.com/mpreissner/labrat/internal/risk"
 	"github.com/mpreissner/labrat/internal/store"
 )
 
@@ -66,7 +67,7 @@ var funcs = template.FuncMap{
 	"f1":    func(f float64) string { return fmt.Sprintf("%.1f", f) },
 	"band": func(b string) string {
 		switch b {
-		case "low", "medium", "high", "none", "unknown":
+		case "low", "medium", "high", "critical", "none", "unknown":
 			return b
 		}
 		return "unknown"
@@ -150,7 +151,7 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 		t.Updates += h.Scan.UpdateCount
 		t.Fixable += h.Scan.VulnFixable
 		t.KEV += h.Scan.VulnKEV
-		if h.Scan.RiskBand == "high" {
+		if h.Scan.RiskBand == "high" || h.Scan.RiskBand == "critical" {
 			t.High++
 		}
 		if h.Scan.RebootRequired {
@@ -183,13 +184,18 @@ func (s *Server) datacenter(w http.ResponseWriter, r *http.Request, hosts, scope
 	switch sel {
 	case "summary":
 		data["Active"], data["Waiting"] = s.activeJobs(ctx), s.Runner.Waiting()
+		data["X"] = exposureRollup(hosts)
 	case "vulns":
-		roll, more, err := s.vulnRollup(ctx, hosts)
+		src := r.URL.Query().Get("src")
+		if src != srcOS && src != srcContainer {
+			src = ""
+		}
+		roll, more, err := s.vulnRollup(ctx, hosts, src)
 		if err != nil {
 			s.fail(w, r, err)
 			return
 		}
-		data["Roll"], data["RollMore"] = roll, more
+		data["Roll"], data["RollMore"], data["Src"] = roll, more, src
 	case "tasks":
 		data["Title"] = "Tasks"
 		jobs, err := s.Store.Jobs(ctx, "", 200)
@@ -336,12 +342,14 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	isNode := h.Kind == "node"
 	var guests []*store.Host
 	var roll totals
+	var nodeX *nodeExposure
 	if isNode {
 		all, err := s.Store.Hosts(ctx)
 		if err != nil {
 			s.fail(w, r, err)
 			return
 		}
+		nodeX = exposureRollup(all).Nodes[nodeName(h)]
 		sortHosts(all)
 		for _, g := range all {
 			if g.Kind == "node" || g.Node != nodeName(h) {
@@ -390,13 +398,16 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	// the review after the user confirms.
 	reviewing := busy && active.Kind == patch.KindReview
 	data := map[string]any{
-		"Title": h.Name, "D": d, "Tabs": tabs, "Tab": sel, "Guests": guests, "Roll": roll,
+		"Title": h.Name, "D": d, "Tabs": tabs, "Tab": sel, "Guests": guests, "Roll": roll, "NodeX": nodeX,
 		"Busy": busy && !reviewing, "Reviewing": reviewing, "ActiveJob": active, "LLM": s.llmEnabled(ctx),
 		"Sets": map[string]int{
 			store.SetAll:      len(d.Updates),
 			store.SetSecurity: len(store.FilterSet(d.Updates, store.SetSecurity)),
 			store.SetFeature:  len(store.FilterSet(d.Updates, store.SetFeature)),
 		},
+	}
+	if h.Scan != nil {
+		data["HX"] = risk.ParseExposure(h.Scan.Exposure)
 	}
 	switch sel {
 	case "snapshots":
@@ -818,6 +829,9 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 		var n int
 		n, err = s.Runner.Vuln.RefreshKEV(kctx)
 		cancel()
+		if err == nil {
+			s.Runner.RefreshAllExposure(ctx)
+		}
 		msg = fmt.Sprintf("KEV catalog refreshed: %d entries", n)
 	case "forget-key":
 		addr := strings.TrimSpace(r.FormValue("addr"))

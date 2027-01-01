@@ -199,6 +199,10 @@ type Result struct {
 	Warnings []string
 
 	// Docker is set when the host runs (or has) a container engine.
+	// IdentityUIDMap is set when uid 0 maps to host uid 0 across the whole
+	// range: inside an LXC that means a privileged container.
+	IdentityUIDMap bool
+
 	Docker         bool
 	Containers     []Container
 	Images         []Image
@@ -214,6 +218,8 @@ type Container struct {
 	State    string // running | exited | …
 	Project  string // compose project
 	Service  string // compose service
+	// Escape lists runtime settings that let a breakout reach the host.
+	Escape []string
 }
 
 // Image is one image used by a container.
@@ -393,6 +399,7 @@ func Parse(out string) *Result {
 			r.RebootRequired = true
 		}
 	}
+	r.IdentityUIDMap = IdentityUIDMap(secs["uidmap"])
 	if lines, ok := secs["containers"]; ok {
 		r.Docker = true
 		r.Containers, r.ContainerError = ParseContainers(lines)
@@ -427,7 +434,7 @@ func ParseContainers(lines []string) ([]Container, string) {
 		if len(f) < 5 || !strings.HasPrefix(f[3], "sha256:") {
 			continue
 		}
-		for len(f) < 7 {
+		for len(f) < 12 {
 			f = append(f, "")
 		}
 		for i := range f {
@@ -438,10 +445,55 @@ func ParseContainers(lines []string) ([]Container, string) {
 		out = append(out, Container{
 			ID: f[0], Name: strings.TrimPrefix(f[1], "/"), ImageRef: f[2], ImageID: f[3],
 			State: f[4], Project: f[5], Service: f[6],
+			Escape: escapeFlags(f[7], f[8], f[9], f[10], f[11]),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, strings.Join(errs, "; ")
+}
+
+// escapeFlags names the settings of a container that let code that breaks
+// out of it reach the host: full privileges, the host's pid or network
+// namespace, the Docker socket, or CAP_SYS_ADMIN.
+func escapeFlags(privileged, pidMode, netMode, capAdd, mounts string) []string {
+	var out []string
+	if strings.TrimSpace(privileged) == "true" {
+		out = append(out, "privileged")
+	}
+	if strings.TrimSpace(pidMode) == "host" {
+		out = append(out, "pid-host")
+	}
+	if strings.TrimSpace(netMode) == "host" {
+		out = append(out, "net-host")
+	}
+	for _, m := range strings.Fields(mounts) {
+		if strings.HasSuffix(m, "/docker.sock") {
+			out = append(out, "docker-sock")
+			break
+		}
+	}
+	var caps []string
+	_ = json.Unmarshal([]byte(capAdd), &caps)
+	for _, c := range caps {
+		c = strings.ToUpper(strings.TrimPrefix(strings.ToUpper(c), "CAP_"))
+		if c == "SYS_ADMIN" || c == "ALL" {
+			out = append(out, "cap-sys-admin")
+			break
+		}
+	}
+	return out
+}
+
+// IdentityUIDMap reports whether /proc/self/uid_map maps uid 0 to host uid 0
+// over the full range.
+func IdentityUIDMap(lines []string) bool {
+	for _, l := range lines {
+		f := strings.Fields(l)
+		if len(f) == 3 && f[0] == "0" && f[1] == "0" && f[2] == "4294967295" {
+			return true
+		}
+	}
+	return false
 }
 
 // ParseImages parses the tab-separated `docker image inspect` lines.

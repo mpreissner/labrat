@@ -116,7 +116,7 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 			UpdateStatus: res[0], RemoteDigest: res[1], UpdateDetail: res[2], Escape: c.Escape,
 			UpdateClass: class, ClassReason: reason, ComposeDir: c.ComposeDir, ComposeFiles: c.ComposeFiles,
 			ComposeMissing: c.ComposeMissing, OptOut: strings.EqualFold(strings.TrimSpace(c.UpdateLabel), "false"), BaseMoved: moved,
-			Runtime: c.Runtime, SystemdUnit: c.SystemdUnit, AutoUpdate: c.AutoUpdate,
+			Runtime: c.Runtime, SystemdUnit: c.SystemdUnit, AutoUpdate: c.AutoUpdate, Owner: c.Owner,
 		})
 	}
 	warnings = append(warnings, r.tagCandidates(ctx, t, rows)...)

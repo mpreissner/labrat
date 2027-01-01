@@ -481,6 +481,13 @@ func TestParsePodman(t *testing.T) {
 		t.Errorf("image %+v", im)
 	}
 
+	// 0.2 collector output: label keys, then the compose check.
+	cur := id + "\t/ha\tghcr.io/home-assistant/x:1\tsha256:" + img + "\trunning\t\t\tfalse\t\thost\tnull\t\t\t\t\t\t\tfoo io.hass.type \t"
+	cs, _ = ParseContainers([]string{cur})
+	if len(cs) != 1 || cs[0].Owner != OwnerHass || cs[0].ComposeMissing {
+		t.Errorf("0.2 format %+v", cs)
+	}
+
 	// 0.1.0 collector output (15 template fields + compose check) still parses.
 	old := id + "\t/web\tnginx:1\tsha256:" + img + "\trunning\tsite\tweb\tfalse\t\tbridge\tnull\t\t/srv\t/srv/c.yml\t\t0"
 	cs, _ = ParseContainers([]string{old})

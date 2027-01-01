@@ -280,6 +280,8 @@ type Container struct {
 	SystemdUnit string `json:"systemd_unit,omitempty"`
 	// AutoUpdate is podman's io.containers.autoupdate label.
 	AutoUpdate string `json:"auto_update,omitempty"`
+	// Owner names an orchestrator whose labels the container carries.
+	Owner string `json:"owner,omitempty"`
 	// Version bumps: the newest tag in each group, where the tag is set
 	// (literal, env, default or manual), the file and variable, the key
 	// shared by services that move together, and why a bump is manual.
@@ -318,11 +320,11 @@ func (s *Store) PutContainers(ctx context.Context, scanID int64, cs []Container)
 	for _, c := range cs {
 		_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO containers(scan_id,id,name,image_ref,image_id,state,project,service,update_status,remote_digest,update_detail,escape_flags,
 			update_class,class_reason,compose_dir,compose_files,compose_missing,opt_out,base_moved,
-			tag_patch,tag_next,tag_major,tag_source,tag_file,tag_var,tag_key,tag_note,runtime,systemd_unit,auto_update)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, scanID, c.ID, c.Name, c.ImageRef, c.ImageID, c.State, c.Project, c.Service,
+			tag_patch,tag_next,tag_major,tag_source,tag_file,tag_var,tag_key,tag_note,runtime,systemd_unit,auto_update,owner)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, scanID, c.ID, c.Name, c.ImageRef, c.ImageID, c.State, c.Project, c.Service,
 			c.UpdateStatus, c.RemoteDigest, c.UpdateDetail, strings.Join(c.Escape, ","),
 			c.UpdateClass, c.ClassReason, c.ComposeDir, mustJSON(nonNil(c.ComposeFiles)), b2i(c.ComposeMissing), b2i(c.OptOut), b2i(c.BaseMoved),
-			c.TagPatch, c.TagNext, c.TagMajor, c.TagSource, c.TagFile, c.TagVar, c.TagKey, c.TagNote, runtimeOr(c.Runtime), c.SystemdUnit, c.AutoUpdate)
+			c.TagPatch, c.TagNext, c.TagMajor, c.TagSource, c.TagFile, c.TagVar, c.TagKey, c.TagNote, runtimeOr(c.Runtime), c.SystemdUnit, c.AutoUpdate, c.Owner)
 		if err != nil {
 			return err
 		}
@@ -335,7 +337,7 @@ func (s *Store) PutContainers(ctx context.Context, scanID int64, cs []Container)
 func (s *Store) Containers(ctx context.Context, scanID int64) ([]Container, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT c.id,c.name,c.image_ref,c.image_id,c.state,c.project,c.service,c.update_status,c.remote_digest,c.update_detail,c.escape_flags,
 		c.update_class,c.class_reason,c.compose_dir,c.compose_files,c.compose_missing,c.opt_out,c.base_moved,
-		c.tag_patch,c.tag_next,c.tag_major,c.tag_source,c.tag_file,c.tag_var,c.tag_key,c.tag_note,c.runtime,c.systemd_unit,c.auto_update,COALESCE(i.source,''),COALESCE(i.title,''),COALESCE(i.created,''),COALESCE(i.base_name,''),
+		c.tag_patch,c.tag_next,c.tag_major,c.tag_source,c.tag_file,c.tag_var,c.tag_key,c.tag_note,c.runtime,c.systemd_unit,c.auto_update,c.owner,COALESCE(i.source,''),COALESCE(i.title,''),COALESCE(i.created,''),COALESCE(i.base_name,''),
 		COALESCE(i.os,''),COALESCE(i.sbom_note,''),COALESCE(NULLIF(i.match_error,''),i.sbom_error,''),COALESCE(i.matched_at,0)
 		FROM containers c LEFT JOIN container_images i ON i.id=c.image_id WHERE c.scan_id=?`, scanID)
 	if err != nil {
@@ -347,7 +349,7 @@ func (s *Store) Containers(ctx context.Context, scanID int64) ([]Container, erro
 		var escape, files string
 		if err := rows.Scan(&c.ID, &c.Name, &c.ImageRef, &c.ImageID, &c.State, &c.Project, &c.Service, &c.UpdateStatus, &c.RemoteDigest,
 			&c.UpdateDetail, &escape, &c.UpdateClass, &c.ClassReason, &c.ComposeDir, &files, &c.ComposeMissing, &c.OptOut, &c.BaseMoved,
-			&c.TagPatch, &c.TagNext, &c.TagMajor, &c.TagSource, &c.TagFile, &c.TagVar, &c.TagKey, &c.TagNote, &c.Runtime, &c.SystemdUnit, &c.AutoUpdate, &c.ImageSource, &c.ImageTitle, &c.ImageCreated, &c.BaseName, &c.ImageOS, &c.SBOMNote, &c.ScanError, &c.MatchedAt); err != nil {
+			&c.TagPatch, &c.TagNext, &c.TagMajor, &c.TagSource, &c.TagFile, &c.TagVar, &c.TagKey, &c.TagNote, &c.Runtime, &c.SystemdUnit, &c.AutoUpdate, &c.Owner, &c.ImageSource, &c.ImageTitle, &c.ImageCreated, &c.BaseName, &c.ImageOS, &c.SBOMNote, &c.ScanError, &c.MatchedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -504,7 +505,9 @@ func (s *Server) containerPage(w http.ResponseWriter, r *http.Request) {
 	var c *containerView
 	for i := range cs {
 		if cs[i].ID == r.PathValue("cid") {
-			v := viewContainer(cs[i], s.Store.ContainerExcluded(ctx, id, cs[i].Name), s.Runner.IsSelfContainer(cs[i]))
+			excl := s.Store.ContainerExcluded(ctx, id, cs[i].Name)
+			v := viewContainer(cs[i], excl, s.Runner.IsSelfContainer(cs[i]))
+			v.Adopt = s.Runner.AdoptEligibility(cs[i], excl)
 			c = &v
 		}
 	}
@@ -533,6 +536,33 @@ func (s *Server) containerPage(w http.ResponseWriter, r *http.Request) {
 		"Title": c.Name, "Host": h, "C": c, "Vulns": vulns, "More": more, "Tabs": tabs, "Tab": pickTab(r, tabs),
 		"Busy": busy && active.Kind != patch.KindReview, "PVE": s.PVE != nil,
 	})
+}
+
+// adoptPreview renders the convert-to-compose dialog for one container:
+// the compose file labrat would write, the environment's variable names
+// (never their values) and what stops the conversion.
+func (s *Server) adoptPreview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id, err := hostIDFromPath(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	h, err := s.Store.Host(ctx, id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	data := map[string]any{"Host": h}
+	p, err := s.Runner.PreviewAdopt(ctx, h, r.PathValue("cid"))
+	if err != nil {
+		data["Err"] = err.Error()
+	} else {
+		data["P"] = p
+	}
+	active, busy := s.Store.ActiveJob(ctx, id)
+	data["Busy"] = busy && active.Kind != patch.KindReview
+	s.fragment(w, http.StatusOK, "ws_container.html", "adoptpreview", data)
 }
 
 // updateEvals looks up the cached evaluation of each update for the
@@ -590,6 +620,7 @@ var jobActions = map[string]string{
 	"scan": patch.KindScan, "apply": patch.KindApply, "rollback": patch.KindRollback, "review": patch.KindReview,
 	"containers-update": patch.KindContainerUpdate, "containers-rollback": patch.KindContainerRollback,
 	"containers-remove": patch.KindContainerRemove, "containers-bump": patch.KindContainerBump,
+	"containers-adopt": patch.KindContainerAdopt,
 }
 
 func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
@@ -635,6 +666,9 @@ func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	opts := optionsFromForm(r)
+	if kind == patch.KindContainerAdopt {
+		opts.Adopt = &patch.AdoptPlan{ContainerID: strings.TrimSpace(r.FormValue("cid")), ConfigHash: r.FormValue("config_hash")}
+	}
 	if needsSnapshotAck(kind) && opts.NoSnapshot && r.FormValue("ack_no_snapshot") != "1" {
 		redirectMsg(w, r, back, "err", "Confirm that you accept patching without a snapshot")
 		return
@@ -715,6 +749,8 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		"TrivyDef":   containers.DefaultTrivyImage,
 		"TrivyOK":    s.Runner.Trivy != nil && s.Runner.Trivy.Available(),
 		"OwnNS":      s.Store.Setting(ctx, patch.SettingOwnNamespaces),
+		"AdoptDir":   s.Store.Setting(ctx, patch.SettingAdoptDir),
+		"AdoptDef":   containers.DefaultAdoptDir,
 	}
 	data["CExcl"], _ = s.Store.AllContainerExclusions(ctx)
 	self := s.Runner.Self()
@@ -738,6 +774,19 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.render(w, r, "settings.html", data)
+}
+
+// validAdoptDir accepts an empty setting (the default) or a plain
+// absolute directory other than the root.
+func validAdoptDir(d string) bool {
+	if d == "" {
+		return true
+	}
+	if d == "/" || !path.IsAbs(d) {
+		return false
+	}
+	_, err := containers.AdoptDir(d, "x")
+	return err == nil
 }
 
 // selfChoices lists the guests the "labrat runs on" picker offers.
@@ -854,11 +903,14 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 	case "containers":
 		mode := r.FormValue("mode")
 		img := strings.TrimSpace(r.FormValue("trivy_image"))
+		adoptDir := strings.TrimRight(strings.TrimSpace(r.FormValue("adopt_dir")), "/")
 		switch {
 		case mode != patch.ContainersFull && mode != patch.ContainersDiscover && mode != patch.ContainersOff:
 			err = errors.New("unknown container scanning mode")
 		case img != "" && !containers.ValidTrivyImage(img):
 			err = errors.New("trivy image must be an image reference such as " + containers.DefaultTrivyImage)
+		case !validAdoptDir(adoptDir):
+			err = errors.New("adopted compose directory must be an absolute path such as " + containers.DefaultAdoptDir)
 		default:
 			if err = set("containers", mode); err == nil {
 				err = set("trivy_image", img)
@@ -866,6 +918,9 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				ns := containers.ParseNamespaces(r.FormValue("own_namespaces"))
 				err = set(patch.SettingOwnNamespaces, strings.Join(ns, "\n"))
+			}
+			if err == nil {
+				err = set(patch.SettingAdoptDir, adoptDir)
 			}
 		}
 	case "self":

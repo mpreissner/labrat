@@ -75,12 +75,16 @@ type Options struct {
 	BumpPlans      []BumpPlan `json:"bump_plans,omitempty"`
 	ReadNotes      bool       `json:"read_notes,omitempty"`
 	ConfirmRestore bool       `json:"confirm_restore,omitempty"`
+	// Adopt is a conversion of a docker run container to compose.
+	Adopt *AdoptPlan `json:"adopt,omitempty"`
 }
 
 // Summary describes an apply's patch set for job lists: "security, 12
 // packages". It is empty for a full upgrade.
 func (o Options) Summary() string {
 	switch {
+	case o.Adopt != nil:
+		return o.Adopt.Name + " → compose"
 	case o.FromJob != 0:
 		return fmt.Sprintf("from job %d", o.FromJob)
 	case len(o.BumpPlans) == 1 && len(o.BumpPlans[0].Containers) == 1:
@@ -273,6 +277,13 @@ func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options)
 		if err := r.checkRollbackSource(ctx, h, &opts); err != nil {
 			return 0, err
 		}
+	case KindContainerAdopt:
+		if !h.InScope() {
+			return 0, errors.New("host is out of scope")
+		}
+		if err := r.freezeAdopt(ctx, h, &opts); err != nil {
+			return 0, err
+		}
 	default:
 		return 0, fmt.Errorf("unknown job kind %q", kind)
 	}
@@ -436,6 +447,8 @@ func (r *Runner) run(ctx context.Context, id int64) {
 			err = r.containerRemove(ctx, j, h, opts)
 		case KindContainerBump:
 			err = r.containerBump(ctx, j, h, opts)
+		case KindContainerAdopt:
+			err = r.containerAdopt(ctx, j, h, opts)
 		default:
 			err = fmt.Errorf("unknown job kind %q", j.Kind)
 		}

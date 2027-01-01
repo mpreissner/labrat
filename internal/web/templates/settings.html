@@ -101,6 +101,8 @@
     <label>Your own registry namespaces, one per line
       <textarea name="own_namespaces" rows="3" placeholder="ghcr.io/you&#10;registry.lab.example/team">{{.OwnNS}}</textarea>
     </label>
+    <label>Adopted compose directory<input name="adopt_dir" value="{{.AdoptDir}}" placeholder="{{.AdoptDef}}"></label>
+    <p class="muted small">When you convert a <code>docker run</code> container to compose, labrat writes its project to a folder named after the container under this directory on the host.</p>
     <p class="muted small">Images under these namespaces, and images with no registry, are custom builds: labrat never updates them in place and warns when they need a rebuild. Other images pulled by tag can be updated from the host's Containers tab.</p>
     <button class="primary">Save</button>
   </form>

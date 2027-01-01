@@ -132,6 +132,7 @@ func (s *Server) Handler() http.Handler {
 	ui.HandleFunc("GET /fragments/tree", s.treeFragment)
 	ui.HandleFunc("GET /fragments/tasks", s.tasksFragment)
 	ui.HandleFunc("GET /hosts/{kind}/{name}/containers/{cid}", s.containerPage)
+	ui.HandleFunc("GET /hosts/{kind}/{name}/containers/{cid}/adopt", s.adoptPreview)
 	ui.HandleFunc("POST /sync", s.syncInventory)
 	ui.HandleFunc("POST /scan-all", s.scanAll)
 	ui.HandleFunc("GET /hosts/{kind}/{name}", s.hostPage)

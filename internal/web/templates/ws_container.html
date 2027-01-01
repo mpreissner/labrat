@@ -52,6 +52,16 @@
   {{end}}
 </section>
 
+{{if $c.Adopt.OK}}
+<section class="card" id="adopt">
+  <h2>Convert to compose</h2>
+  <p>{{$c.Name}} was started with <code>docker run</code>, so labrat cannot update it. labrat can write a compose project that reproduces it and recreate it under compose. From then on it updates like any other compose service.</p>
+  <div id="adoptpreview"><button type="button" hx-get="/hosts/{{$h.ID}}/containers/{{$c.ID}}/adopt" hx-target="#adoptpreview" hx-swap="innerHTML" hx-push-url="false">Preview the compose file</button></div>
+</section>
+{{else if and (not $c.Self) (not $c.Project) (eq (or $c.Runtime "docker") "docker")}}
+<p class="muted small">Not convertible to compose: {{$c.Adopt.Reason}}.</p>
+{{end}}
+
 {{if and $c.HasTags (not $c.Self)}}
 <section class="card">
   <h2>Newer version</h2>
@@ -112,4 +122,26 @@
 {{template "imagevulnstable" .Vulns}}
 {{with .More}}<p class="muted small">and {{.}} more not shown.</p>{{end}}
 {{end}}
+{{end}}
+
+{{define "adoptpreview"}}{{$h := .Host}}
+{{with .Err}}<div class="flash err">{{.}}</div>{{else}}{{with .P}}
+<p>labrat writes <code>{{.Dir}}/compose.yaml</code>{{if .EnvKeys}} and <code>{{.Dir}}/container.env</code> (mode 0600){{end}} as project <code>{{.Project}}</code>:</p>
+<pre class="copy">{{.Compose}}</pre>
+{{with .EnvKeys}}<p>Environment: {{range $i, $k := .}}{{if $i}}, {{end}}<code>{{$k}}=••••</code>{{end}} <span class="muted small">values are copied on the host and never leave it</span></p>{{end}}
+{{with .Ignored}}<p class="muted small">Not carried over: {{join . "; "}}.</p>{{end}}
+{{with .Blockers}}<div class="flash warn">Cannot convert: {{join . "; "}}.</div>{{end}}
+{{with .Problem}}<div class="flash warn">{{.}}</div>{{end}}
+{{if .OK}}
+<form method="post" action="/hosts/{{$h.ID}}/containers-adopt" class="stack" hx-confirm="Convert {{.Name}} to compose project {{.Project}}?{{if .Running}} It stops briefly while compose recreates it.{{end}}">
+  <input type="hidden" name="cid" value="{{.ID}}">
+  <input type="hidden" name="config_hash" value="{{.Hash}}">
+  <p>labrat first creates a stopped copy from the compose file and checks that it matches {{.Name}} exactly, without touching the original. Then it takes snapshot <code>labrat-&lt;timestamp&gt;</code>, stops {{.Name}} and renames it to keep it, and {{if .Running}}starts the compose service and waits for it to come up{{else}}creates the compose service, stopped like the original{{end}}. If any step fails, the original is put back. Volumes and bind mounts are reused, never copied.</p>
+  {{if .Running}}<p class="warnline">Expect a short outage while the container is recreated.</p>{{end}}
+  <label class="check"><input type="checkbox" name="no_snapshot" value="1"> skip the snapshot</label>
+  <label class="check"><input type="checkbox" name="ack_no_snapshot" value="1"> I accept that skipping the snapshot leaves only the parked original as a rollback</label>
+  <button class="danger" {{if $.Busy}}disabled{{end}}>Convert {{.Name}} to compose</button>
+</form>
+{{end}}
+{{end}}{{end}}
 {{end}}

@@ -1,6 +1,7 @@
 # Full-stack inventory, risk roll-up and container updates
 
-Status: approved 2026-12-31. The owner's decisions on draft 1 are
+Status: approved 2026-12-31; §1 exposure revised the same day from a 0–100
+scale to expected exploitable vulnerabilities. The owner's decisions on draft 1 are
 folded in:
 
 - Risk rolls up from the lowest level (package, venv, image) through
@@ -36,40 +37,61 @@ both up every level:
 - **Update risk:** the chance that applying the pending updates breaks
   something. Today it is `risk_score` (heuristics, then the LLM review).
 
-Both get a 0–100 score and a band (low < 25 ≤ medium < 55 ≤ high < 80 ≤
-critical). Update risk keeps its current formula and the critical band is
-new. Exposure is new.
+Update risk keeps its 0–100 score and band (low < 25 ≤ medium < 55 ≤ high
+< 80 ≤ critical) and its current formula; the critical band is new.
+
+Exposure is **not** a 0–100 scale. Draft 2 used one (worst finding plus a
+capped breadth bonus) and it saturated: every node and every host running a
+few off-the-shelf images sat at 100, so the number could not rank them.
+Exposure is instead an absolute quantity: **expected exploitable
+vulnerabilities**, the number of findings we expect to see exploited, shown as
+"≈23 likely exploitable". It is uncapped and it adds up, so a node with twice
+the exploitable surface reads twice as high, however big the numbers get.
 
 ### Exposure at the leaf
 
-Each finding scores as follows. A finding is one CVE in one package at one
-location: OS package, image package, venv package or npm package.
+A finding is one CVE in one package at one location: OS package, image
+package, venv package or npm package. Its value is:
 
-| Condition | Score |
+| Condition | Value |
 |---|---|
-| Listed in CISA KEV | 95 |
-| CVSS ≥ 9.0 | 80 |
-| CVSS ≥ 7.0, or EPSS ≥ 0.5 | 60 |
-| CVSS ≥ 4.0 | 35 |
-| Other or unknown | 10 |
+| Listed in CISA KEV | 1.0 (it is being exploited) |
+| Otherwise | its EPSS: FIRST's probability of exploitation in the next 30 days |
 
-A finding with no fix available keeps its score: it still carries risk. It is
-counted separately as "unfixed" so it is not reported as patchable.
+FIRST never publishes an EPSS of exactly 0, so 0 means "not known" and adds
+nothing. Coverage on the lab is about 99% of OS and image findings. CVSS does
+not enter the value; it stays on every finding for display and sorting.
+
+A finding with no fix available keeps its value: it still carries risk. It is
+counted separately as "unfixed" so it is not reported as patchable. A finding
+is "actionable" (counted, not weighted) when it is KEV or its EPSS is ≥ 0.1.
 
 ### Roll-up
 
-Every level has the same shape: **score = max(child scores) + 3 for each
-additional child scoring ≥ 60 (at most +15) + context modifiers**, capped at
-100. Counts (fixable, unfixed, KEV, by source) are summed so the UI can show
-where the exposure comes from.
+Every level is a **sum** of its children, with multipliers for context.
+Counts (fixable, unfixed, KEV, actionable, by source) are summed too, so the
+UI can show where the exposure comes from.
 
-| Level | Children | Context modifiers |
+| Level | Value | Context |
 |---|---|---|
-| Env / image | its findings | — |
-| Container | its image | **+10 escape-prone**: privileged, `pid`/`network` = host, Docker socket mounted, or `CAP_SYS_ADMIN`. Running containers count in full; stopped ones at half score. |
-| Host | OS findings, its containers, its envs | **+15 per unowned executable that is running** (at most +30). Any unowned executable sets the floor to at least medium. |
-| Node | the node's own host score, and its guests | **+10 per privileged LXC whose score is ≥ 60**: an escape from a privileged LXC is root on the node. |
-| Datacenter | nodes | — |
+| Env / image | Σ its findings | — |
+| Container | its image's value | **× 1.5 escape-prone**: privileged, `pid`/`network` = host, Docker socket mounted, or `CAP_SYS_ADMIN`. **× 0.5 stopped.** Both can apply (× 0.75). |
+| Host | OS + Σ containers + software | **+1.0 per running unowned executable, +0.25 per other unowned executable**, at most +5 in all. |
+| Node | its own host + Σ guests | **A privileged LXC counts × 1.5** toward its node: an escape from it is root on the node. |
+| Datacenter | Σ nodes | — |
+
+Each container counts on its own: two containers from the same image on one
+host are two attack surfaces, so both count.
+
+Bands, at every level:
+
+| Band | Value |
+|---|---|
+| none | 0 |
+| low | < 0.5 |
+| medium | < 2 |
+| high | < 5 |
+| critical | ≥ 5, **or any KEV finding** |
 
 The collector gains the inputs for the escape-prone modifiers. It adds
 `HostConfig.Privileged`, `HostConfig.PidMode`, `HostConfig.NetworkMode`,
@@ -85,19 +107,24 @@ table tests. They are a starting point to tune.
 The scans table gains:
 
 ```sql
-exposure_score INTEGER NOT NULL DEFAULT 0,
+exposure_value REAL    NOT NULL DEFAULT 0,  -- expected exploitable
 exposure_band  TEXT    NOT NULL DEFAULT '',
-exposure       TEXT    NOT NULL DEFAULT '{}'  -- JSON: counts by source
-                                              -- {os,containers,software}
-                                              -- x {fixable,unfixed,kev},
-                                              -- plus escape-prone, unowned
-                                              -- and running-unowned counts
+exposure       TEXT    NOT NULL DEFAULT '{}'  -- JSON: counts and value by
+                                              -- source {os,containers,software}
+                                              -- x {fixable,unfixed,kev,
+                                              -- actionable,expected}, plus
+                                              -- escape-prone, unowned and
+                                              -- running-unowned counts
 ```
 
+(`exposure_score INTEGER`, from draft 2, is left in place and no longer
+written.)
+
 Host exposure is computed when a scan is stored, and again when a container
-image finishes matching, because images match after the scan. Node and
-datacenter values are computed when a page is rendered, from the hosts'
-latest scans, and are not stored.
+image finishes matching, because images match after the scan. It is
+recomputed for every host at startup, so a formula change needs no rescan.
+Node and datacenter values are computed when a page is rendered, from the
+hosts' latest scans, and are not stored.
 
 ### Risk reviews
 
@@ -126,16 +153,16 @@ latest scans, and are not stored.
 ### UI
 
 - **Tree:** each host, node and the datacenter gets a small exposure dot
-  (none, medium, high or critical) beside the existing state icon. The color
+  (low, medium, high or critical) beside the existing state icon. The color
   is paired with a `title` and an `aria-label`, so meaning does not rely on
   color alone.
-- **Datacenter → Summary:** an exposure card with the score, band and a
-  by-source split (OS / containers / software), plus the five hosts that
-  contribute most.
+- **Datacenter → Summary:** an exposure card with the value ("≈N likely
+  exploitable"), band and a by-source split (OS / containers / software),
+  plus the five hosts that contribute most.
 - **Datacenter → Vulnerabilities:** the existing roll-up adds container and
   software findings. It gains a Source column and source filter chips.
-- **Node → Summary:** node exposure, with each guest's contribution and a
-  privileged LXC marker.
+- **Node → Summary:** node exposure, with each guest's contribution (× 1.5
+  for a privileged LXC) and a privileged LXC marker.
 - **Host → Summary:** exposure and update risk side by side, each with its
   reasons.
 

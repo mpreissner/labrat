@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sort"
+	"time"
 
 	"github.com/mpreissner/labrat/internal/collect"
 	"github.com/mpreissner/labrat/internal/containers"
@@ -41,17 +42,24 @@ func (m imageFindings) get(ctx context.Context, st *store.Store, imageID string)
 	seen := map[string]int{}
 	var out []risk.Finding
 	for _, v := range vs {
-		f := risk.Finding{CVSS: v.CVSSScore, EPSS: v.EPSS, KEV: v.KEV, Fixable: v.Fixed != ""}
+		f := risk.Finding{CVSS: v.CVSSScore, EPSS: v.EPSS, KEV: v.KEV, Fixable: v.Fixed != "",
+			ID: v.VulnID, Pkg: v.Pkg, Version: v.Installed, Fix: v.Fixed, Inert: risk.Inert(v.Pkg, true)}
 		if f.CVSS == 0 {
 			f.CVSS = severityCVSS(v.Severity)
 		}
 		// one finding per vulnerability: an image often carries the same
-		// CVE in several packages; keep the worst view of it.
+		// CVE in several packages; keep the worst view of it. It is inert
+		// only when it is inert in every package.
 		if i, ok := seen[v.VulnID]; ok {
 			o := &out[i]
 			o.CVSS, o.EPSS = max(o.CVSS, f.CVSS), max(o.EPSS, f.EPSS)
 			o.KEV = o.KEV || f.KEV
-			o.Fixable = o.Fixable || f.Fixable
+			if f.Fixable && !o.Fixable {
+				o.Fixable, o.Fix = true, f.Fix
+			}
+			if o.Inert != "" && f.Inert == "" {
+				o.Inert, o.Pkg, o.Version = "", f.Pkg, f.Version
+			}
 			continue
 		}
 		seen[v.VulnID] = len(out)
@@ -79,8 +87,13 @@ func scanExposure(ctx context.Context, st *store.Store, scanID int64, imgs image
 	if err != nil {
 		return risk.Exposure{}, err
 	}
+	inContainer := hostInContainer(ctx, st, sc.HostID)
 	for _, v := range vulns {
-		f := risk.Finding{CVSS: v.CVSSScore, EPSS: v.EPSS, KEV: v.KEV, Fixable: v.Status == "fixed"}
+		f := risk.Finding{CVSS: v.CVSSScore, EPSS: v.EPSS, KEV: v.KEV, Fixable: v.Status == store.VulnFixed,
+			ID: v.Ref(), Version: v.Version, Fix: v.Fix, Inert: risk.InertAll(v.Packages, inContainer)}
+		if len(v.Packages) > 0 {
+			f.Pkg = v.Packages[0]
+		}
 		if f.CVSS == 0 {
 			f.CVSS = severityCVSS(v.Severity)
 		}
@@ -100,6 +113,13 @@ func scanExposure(ctx context.Context, st *store.Store, scanID int64, imgs image
 		})
 	}
 	return risk.HostExposure(in), nil
+}
+
+// hostInContainer reports whether a host is an LXC, where no kernel of its
+// own boots.
+func hostInContainer(ctx context.Context, st *store.Store, hostID string) bool {
+	h, err := st.Host(ctx, hostID)
+	return err == nil && h != nil && h.Kind == "lxc"
 }
 
 // refreshExposure recomputes and stores the exposure of scanID and of every
@@ -125,23 +145,44 @@ func (r *Runner) refreshExposure(ctx context.Context, jobID, scanID int64, cr *c
 	}
 	imgs := imageFindings{}
 	for _, id := range ids {
-		e, err := r.storeExposure(ctx, id, imgs)
+		e, prev, err := r.storeExposure(ctx, id, imgs)
 		if err != nil {
 			r.logf(ctx, jobID, "warning: exposure: %s", err)
 			continue
 		}
 		if id == scanID {
 			r.logf(ctx, jobID, "exposure ≈%s likely exploitable (%s)", risk.FormatExpected(e.Expected), e.Band)
+			if prev != "" && prev != e.Band {
+				r.logf(ctx, jobID, "exposure band %s → %s", prev, e.Band)
+			}
+			if e.Why != "" {
+				r.logf(ctx, jobID, "%s", e.Why)
+			}
 		}
 	}
 }
 
-func (r *Runner) storeExposure(ctx context.Context, scanID int64, imgs imageFindings) (risk.Exposure, error) {
-	e, err := scanExposure(ctx, r.Store, scanID, imgs)
+// storeExposure computes and stores a scan's exposure and writes it into
+// the host's daily history for the day the scan finished. prev is the band
+// of the host's previous history row, "" when it has none.
+func (r *Runner) storeExposure(ctx context.Context, scanID int64, imgs imageFindings) (e risk.Exposure, prev string, err error) {
+	e, err = scanExposure(ctx, r.Store, scanID, imgs)
 	if err != nil {
-		return e, err
+		return e, "", err
 	}
-	return e, r.Store.SetScanExposure(ctx, scanID, e.Expected, e.Band, e.JSON())
+	if err := r.Store.SetScanExposure(ctx, scanID, e.Expected, e.Band, e.JSON()); err != nil {
+		return e, "", err
+	}
+	sc, err := r.Store.Scan(ctx, scanID)
+	if err != nil || sc.FinishedAt == 0 || (sc.Status != "ok" && sc.Status != "unsupported") {
+		return e, "", nil
+	}
+	d, err := r.Store.ScanDay(ctx, scanID, store.Day(time.Unix(sc.FinishedAt, 0)))
+	if err != nil {
+		return e, "", err
+	}
+	prev, err = r.Store.UpsertHostDay(ctx, d)
+	return e, prev, err
 }
 
 // RefreshAllExposure recomputes the exposure of every host's last scan: at
@@ -159,7 +200,7 @@ func (r *Runner) RefreshAllExposure(ctx context.Context) {
 		if h.LastScanID == 0 {
 			continue
 		}
-		if _, err := r.storeExposure(ctx, h.LastScanID, imgs); err != nil {
+		if _, _, err := r.storeExposure(ctx, h.LastScanID, imgs); err != nil {
 			slog.Warn("exposure refresh", "host", h.Name, "err", err)
 			continue
 		}
@@ -188,6 +229,9 @@ func (r *Runner) hostContext(ctx context.Context, sc *store.Scan) *llm.HostConte
 			Outdated: c.UpdateStatus == containers.StatusOutdated,
 		}
 		for _, x := range fs {
+			if x.Inert != "" {
+				continue
+			}
 			if x.Fixable {
 				f.Fixable++
 			} else {

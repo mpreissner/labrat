@@ -10,19 +10,21 @@
 {{template "tabs" .}}
 
 {{if eq .Tab "summary"}}
+{{with .ScoringBanner}}<div class="flash">Since {{.}} labrat checks every installed package against OSV, not only those with a pending update, so hosts show more findings than before. The jump comes from better coverage, not from new problems. Kernel headers, and kernels inside containers, are listed as inert and no longer count.
+  <form method="post" action="/settings/scoring-banner" class="inline"><button class="small">Dismiss</button></form></div>{{end}}
 <section class="tiles">
   <div class="tile"><b>{{.T.InScope}}</b><span>hosts in scope</span></div>
-  <div class="tile"><b>{{.T.Updates}}</b><span>pending updates</span></div>
-  <div class="tile"><b>{{.T.Fixable}}</b><span>vulns fixable</span></div>
-  <div class="tile {{if .T.KEV}}hot{{end}}"><b>{{.T.KEV}}</b><span>known exploited</span></div>
+  <div class="tile"><b>{{.T.Updates}}</b><span>pending updates</span>{{with $.Trend}}{{template "trend" .Updates}}{{end}}</div>
+  <div class="tile"><b>{{.T.Fixable}}</b><span>vulns fixable</span>{{with $.Trend}}{{template "trend" .Fixable}}{{end}}</div>
+  <div class="tile {{if .T.KEV}}hot{{end}}"><b>{{.T.KEV}}</b><span>known exploited</span>{{with $.Trend}}{{template "trend" .KEV}}{{end}}</div>
   <div class="tile {{if .T.High}}warm{{end}}"><b>{{.T.High}}</b><span>high patch risk</span></div>
-  <div class="tile"><b>{{.T.Reboot}}</b><span>need reboot</span></div>
-  <div class="tile {{if .T.Failed}}warm{{end}}"><b>{{.T.Failed}}</b><span>failed services</span></div>
+  <div class="tile"><b>{{.T.Reboot}}</b><span>need reboot</span>{{with $.Trend}}{{template "trend" .Reboot}}{{end}}</div>
+  <div class="tile {{if .T.Failed}}warm{{end}}"><b>{{.T.Failed}}</b><span>failed services</span>{{with $.Trend}}{{template "trend" .Failed}}{{end}}</div>
   <div class="tile"><b>{{.T.Unscanned}}</b><span>not scanned</span></div>
 </section>
 {{with .X}}{{if .Scanned}}
 <section class="card exposure">
-  <h2>Security exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable · rolled up from every host, container and package</span></h2>
+  <h2>Security exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable · rolled up from every host, container and package</span>{{with $.Trend}}{{template "trend" .Score}}{{end}}</h2>
   <div class="cols">
   <table class="grid compact">
     <thead><tr><th>Source</th><th>Findings</th><th>Fixable</th><th>Unfixed</th><th>KEV</th><th>Likely exploitable</th></tr></thead>
@@ -37,7 +39,7 @@
   </table>
   {{if .Top}}<div>
     <h3>Most exposed</h3>
-    <ol class="plain top">{{range .Top}}<li><a href="{{hostURL .ID}}">{{.Name}}</a> {{template "band" .Band}} ≈{{.Value}}{{if .Privileged}} <span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}{{with .Reasons}}<div class="muted small">{{index . 0}}</div>{{end}}</li>{{end}}</ol>
+    <ol class="plain top">{{range .Top}}<li><a href="{{hostURL .ID}}">{{.Name}}</a> {{template "band" .Band}} ≈{{.Value}}{{with .Spark}} <span class="trend">{{.}}</span>{{end}}{{if .Privileged}} <span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}{{if .Why}}<div class="muted small">{{.Why}}</div>{{else}}{{with .Reasons}}<div class="muted small">{{index . 0}}</div>{{end}}{{end}}</li>{{end}}</ol>
   </div>{{end}}
   </div>
 </section>
@@ -75,6 +77,7 @@
   <a href="?tab=vulns" {{if not .Src}}class="on"{{end}}>every source</a>
   <a href="?tab=vulns&amp;src=os" {{if eq .Src "os"}}class="on"{{end}}>OS packages</a>
   <a href="?tab=vulns&amp;src=container" {{if eq .Src "container"}}class="on"{{end}}>container images</a>
+  {{if or .Inert .ShowInert}}<a href="?tab=vulns{{with .Src}}&amp;src={{.}}{{end}}{{if not .ShowInert}}&amp;inert=1{{end}}" {{if .ShowInert}}class="on"{{end}} title="kernel headers, and kernels in containers where no kernel of their own boots: listed, but they count for nothing">{{if .ShowInert}}showing inert findings{{else}}{{.Inert}} inert hidden{{end}}</a>{{end}}
 </div>
 {{if .Roll}}
 <table class="grid">

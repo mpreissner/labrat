@@ -614,11 +614,27 @@ func (r *Runner) scanInto(ctx context.Context, jobID, scanID int64, h *store.Hos
 	})
 	sr.Warnings = append(sr.Warnings, ev.Warnings...)
 	sr.Vulns = ev.Links
+	if ev.Evaluated > 0 {
+		r.logf(ctx, jobID, "%d packages evaluated against OSV", ev.Evaluated)
+	}
 
+	// findings that cannot run here (kernel headers; a kernel in a
+	// container) stay listed but count for nothing
+	pkgsOf := map[string][]string{}
+	for _, l := range ev.Links {
+		pkgsOf[l.VulnID] = append(pkgsOf[l.VulnID], l.Package)
+	}
+	inert := map[string]bool{}
+	for id, ps := range pkgsOf {
+		inert[id] = risk.InertAll(ps, h.Kind == "lxc") != ""
+	}
 	fixedBy := map[string]int{}
 	fixed, open := map[string]bool{}, map[string]bool{}
 	for _, l := range ev.Links {
-		if l.Status == "fixed" {
+		if inert[l.VulnID] {
+			continue
+		}
+		if l.Status == store.VulnFixed {
 			fixed[l.VulnID] = true
 			fixedBy[l.Package]++
 		} else {

@@ -688,9 +688,12 @@ func srpmName(s string) string {
 }
 
 // ParseDnfCheckUpdate parses `dnf check-update` output, joining wrapped lines.
+// dnf prints a package once per enabled repo that carries the same build, so
+// repeated name.arch entries are dropped.
 func ParseDnfCheckUpdate(lines []string) []Update {
 	var out []Update
 	var carry string
+	seen := map[string]bool{}
 	for _, l := range lines {
 		t := strings.TrimSpace(l)
 		if t == "" {
@@ -718,6 +721,10 @@ func ParseDnfCheckUpdate(lines []string) []Update {
 		if dot <= 0 {
 			continue
 		}
+		if seen[f[0]] {
+			continue
+		}
+		seen[f[0]] = true
 		out = append(out, Update{Name: f[0][:dot], Arch: f[0][dot+1:], Candidate: normEpoch(f[1]), Action: "upgrade"})
 	}
 	return out

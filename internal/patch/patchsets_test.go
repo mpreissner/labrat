@@ -83,6 +83,16 @@ func TestApplyFreezesSet(t *testing.T) {
 		t.Errorf("stale scan: %v, want ErrScanChanged", err)
 	}
 
+	// Repeated rows (multi-arch, or scans stored before dnf duplicates were
+	// dropped) freeze each name once.
+	dup := store.Update{Name: "glibc", Installed: "1", Candidate: "2", Action: "upgrade", Category: "security"}
+	scan = scanHost(t, st, "qemu/101", "ol", dup, dup)
+	id, _ = r.Enqueue(ctx, "qemu/101", KindApply, Options{Set: store.SetSecurity, ScanID: scan})
+	if o := jobOptions(t, st, id); strings.Join(o.Packages, ",") != "glibc" {
+		t.Fatalf("duplicate rows froze %v", o.Packages)
+	}
+	_ = st.FinishJob(ctx, id, "cancelled", "")
+
 	// A set that is empty is refused rather than run as a no-op.
 	scanHost(t, st, "qemu/101", "debian", store.Update{Name: "vim", Installed: "1", Candidate: "2", Action: "upgrade"})
 	if _, err := r.Enqueue(ctx, "qemu/101", KindApply, Options{Set: store.SetSecurity}); err == nil || !strings.Contains(err.Error(), "no pending security") {

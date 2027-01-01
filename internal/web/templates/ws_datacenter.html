@@ -3,7 +3,15 @@
   <h1><svg class="ic"><use href="/static/icons.svg#datacenter"/></svg> Datacenter</h1>
   <div class="actions">
     <form method="post" action="/sync" class="inline"><button {{if not .PVE}}disabled title="Proxmox API not configured"{{end}}>Sync inventory</button></form>
-    <form method="post" action="/scan-all" class="inline"><button class="primary" {{if not .PVE}}disabled{{end}}>Scan all</button></form>
+    <form method="post" action="/scan-all" class="inline"><button {{if not .PVE}}disabled{{end}}>Scan all</button></form>
+    {{if .HostCount}}<details class="menu">
+      <summary class="button primary">Patch ▾</summary>
+      <div class="menu-list" role="menu">
+        <button role="menuitem" class="danger" hx-get="/patch/security" hx-target="#patchdialog" hx-swap="innerHTML">Security patches…</button>
+        <button role="menuitem" hx-get="/patch/feature" hx-target="#patchdialog" hx-swap="innerHTML">Feature patches…</button>
+        <button role="menuitem" hx-get="/patch/all" hx-target="#patchdialog" hx-swap="innerHTML">All patches…</button>
+      </div>
+    </details>{{end}}
   </div>
 </div>
 {{if not .PVE}}<div class="flash warn">Proxmox API is not configured. Set <code>LABRAT_PVE_URL</code>, <code>LABRAT_PVE_TOKEN_ID</code> and <code>LABRAT_PVE_TOKEN_SECRET</code> and restart.</div>{{end}}
@@ -12,46 +20,45 @@
 {{if eq .Tab "summary"}}
 {{with .ScoringBanner}}<div class="flash">Since {{.}} labrat checks every installed package against OSV, not only those with a pending update, so hosts show more findings than before. The jump comes from better coverage, not from new problems. Kernel headers, and kernels inside containers, are listed as inert and no longer count.
   <form method="post" action="/settings/scoring-banner" class="inline"><button class="small">Dismiss</button></form></div>{{end}}
-<section class="tiles">
-  <a class="tile" href="/?tab=hosts"><b>{{.T.InScope}}</b><span>hosts in scope</span></a>
-  <a class="tile" href="/?tab=hosts&amp;f=updates"><b>{{.T.Updates}}</b><span>pending updates</span>{{with $.Trend}}{{template "trend" .Updates}}{{end}}</a>
-  <a class="tile" href="/?tab=vulns&amp;fix=fixable"><b>{{.T.Fixable}}</b><span>vulns fixable</span>{{with $.Trend}}{{template "trend" .Fixable}}{{end}}</a>
-  <a class="tile {{if .T.KEV}}hot{{end}}" href="/?tab=vulns&amp;kev=1"><b>{{.T.KEV}}</b><span>known exploited</span>{{with $.Trend}}{{template "trend" .KEV}}{{end}}</a>
-  <a class="tile {{if .T.High}}warm{{end}}" href="/?tab=hosts&amp;f=risk"><b>{{.T.High}}</b><span>high patch risk</span></a>
-  <a class="tile" href="/?tab=hosts&amp;f=reboot"><b>{{.T.Reboot}}</b><span>need reboot</span>{{with $.Trend}}{{template "trend" .Reboot}}{{end}}</a>
-  <a class="tile {{if .T.Failed}}warm{{end}}" href="/?tab=hosts&amp;f=failed"><b>{{.T.Failed}}</b><span>failed services</span>{{with $.Trend}}{{template "trend" .Failed}}{{end}}</a>
-  <a class="tile" href="/?tab=hosts&amp;f=unscanned"><b>{{.T.Unscanned}}</b><span>not scanned</span></a>
+{{if .HostCount}}
+{{template "kpis" .KPIs}}
+<div class="dash">
+{{template "chartcard" .Chart}}
+<section class="card span2">
+  <header class="card-head"><h2>Most exposed</h2><a href="/?tab=hosts&amp;sort=exposure">View all →</a></header>
+  {{with .X}}{{if .Top}}<ol class="rows">{{range .Top}}<li>
+    <a href="{{hostURL .ID}}"><b>{{.Name}}</b></a> <span class="muted small">{{.ID}}</span>
+    <span class="end">{{with .Spark}}<span class="trend">{{.}}</span>{{end}}<span class="num">≈{{.Value}}</span> {{template "band" .Band}}</span>
+    {{if .Privileged}}<span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}
+    {{if .Why}}<div class="muted small">{{.Why}}</div>{{else}}{{with .Reasons}}<div class="muted small">{{index . 0}}</div>{{end}}{{end}}
+  </li>{{end}}</ol>
+  {{else if .Scanned}}<p class="empty">No host carries exposure. Nothing to do here.</p>
+  {{else}}<p class="empty">No host scanned yet: click <b>Scan all</b>.</p>{{end}}{{end}}
 </section>
-{{with .X}}{{if .Scanned}}
-<section class="card exposure">
-  <h2>Security exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable · rolled up from every host, container and package</span>{{with $.Trend}}{{template "trend" .Score}}{{end}}</h2>
-  <div class="cols">
+<section class="card span2">
+  <header class="card-head"><h2>Exposure by source</h2><a href="/?tab=vulns">View all →</a></header>
+  {{if .X.Value.IsZero}}<p class="empty">No exposure from any source{{if not .X.Scanned}} yet: click <b>Scan all</b>{{end}}.</p>
+  {{else}}
+  <svg class="bar" viewBox="0 0 100 6" preserveAspectRatio="none" role="img" aria-label="share of exposure by source">{{range .Shares}}{{if .W}}<rect class="{{.Class}}" x="{{printf "%.2f" .X}}" y="0" width="{{printf "%.2f" .W}}" height="6"><title>{{.Name}} {{.Pct}}%</title></rect>{{end}}{{end}}</svg>
   <table class="grid compact">
-    <thead><tr><th>Source</th><th>Findings</th><th>Fixable</th><th>Unfixed</th><th>KEV</th><th>Likely exploitable</th></tr></thead>
-    <tbody>{{range .Sources}}<tr>
-      <td data-l="Source">{{.Name}}</td>
-      <td data-l="Findings">{{.Total}}</td>
-      <td data-l="Fixable">{{.Fixable}}</td>
-      <td data-l="Unfixed">{{.Unfixed}}</td>
-      <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">{{.KEV}}</span>{{else}}0{{end}}</td>
-      <td data-l="Likely exploitable">{{if .Expected}}≈{{xp .Expected}}{{else}}—{{end}}</td>
+    <thead><tr><th>Source</th><th class="num">Findings</th><th class="num">Fixable</th><th class="num">KEV</th><th class="num">Likely exploitable</th><th class="num">Share</th></tr></thead>
+    <tbody>{{range .Shares}}<tr>
+      <td data-l="Source"><span class="sw {{.Class}}"></span>{{.Name}}</td>
+      <td data-l="Findings" class="num">{{.Total}}</td>
+      <td data-l="Fixable" class="num">{{.Fixable}}</td>
+      <td data-l="KEV" class="num">{{if .KEV}}<span class="badge sev-critical">{{.KEV}}</span>{{else}}0{{end}}</td>
+      <td data-l="Likely exploitable" class="num">≈{{xp .Expected}}</td>
+      <td data-l="Share" class="num">{{.Pct}}%</td>
     </tr>{{end}}</tbody>
   </table>
-  {{if .Top}}<div>
-    <h3>Most exposed</h3>
-    <ol class="plain top">{{range .Top}}<li><a href="{{hostURL .ID}}">{{.Name}}</a> {{template "band" .Band}} ≈{{.Value}}{{with .Spark}} <span class="trend">{{.}}</span>{{end}}{{if .Privileged}} <span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}{{if .Why}}<div class="muted small">{{.Why}}</div>{{else}}{{with .Reasons}}<div class="muted small">{{index . 0}}</div>{{end}}{{end}}</li>{{end}}</ol>
-  </div>{{end}}
-  </div>
+  {{end}}
+  <p class="muted small">Likely exploitable sums each finding's chance of exploitation (EPSS), with known-exploited findings counted as 1. Inert findings (kernel headers, kernels inside containers) do not count.</p>
 </section>
-{{end}}{{end}}
-{{if .HostCount}}
-<div class="patchbar">
-  <button class="danger" hx-get="/patch/security" hx-target="#patchdialog" hx-swap="innerHTML">Apply Security Patches</button>
-  <button hx-get="/patch/feature" hx-target="#patchdialog" hx-swap="innerHTML">Apply Feature Patches</button>
-  <button hx-get="/patch/all" hx-target="#patchdialog" hx-swap="innerHTML">Apply All Patches</button>
-</div>
-{{end}}
 {{template "active" .}}
+</div>
+{{else}}
+<section class="card"><p class="empty">No hosts in scope yet. {{if .PVE}}Click <b>Sync inventory</b> to pull guests and nodes from Proxmox, then <b>Scan all</b>.{{else}}Configure the Proxmox API first.{{end}}</p></section>
+{{end}}
 
 {{else if eq .Tab "hosts"}}{{$q := .Q}}
 {{if .HostCount}}
@@ -170,14 +177,12 @@
 {{end}}
 
 {{define "active"}}
-<div id="active" hx-get="/fragments/active" hx-trigger="every 4s" hx-target="this" hx-swap="outerHTML">
-{{if .Active}}
-<section class="card">
-  <h2>Running now</h2>
-  <ul class="plain">
-  {{range .Active}}<li>{{template "status" .Status}} <a href="/jobs/{{.ID}}">#{{.ID}} {{.Kind}}</a>{{with optsummary .Options}} <span class="muted">({{.}})</span>{{end}} on <a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a>{{with index $.Waiting .ID}} <span class="muted">· waiting for {{.}}</span>{{end}} <span class="muted">{{ago .CreatedAt}}</span></li>{{end}}
+<section id="active" class="card span3" hx-get="/fragments/active" hx-trigger="every 4s" hx-target="this" hx-swap="outerHTML">
+  <header class="card-head"><h2>Recent activity</h2><a href="/?tab=tasks">View all →</a></header>
+  {{if or .Active .Recent}}<ul class="rows">
+  {{range .Active}}<li class="live">{{template "status" .Status}} <a href="/jobs/{{.ID}}">#{{.ID}} {{.Kind}}</a>{{with optsummary .Options}} <span class="muted">({{.}})</span>{{end}} on <a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a>{{with index $.Waiting .ID}} <span class="muted">· waiting for {{.}}</span>{{end}} <span class="end muted small">started {{ago .CreatedAt}}</span></li>{{end}}
+  {{range .Recent}}<li>{{template "status" .Status}} <a href="/jobs/{{.ID}}">#{{.ID}} {{.Kind}}</a>{{with optsummary .Options}} <span class="muted">({{.}})</span>{{end}} on <a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a> <span class="end muted small">{{ago .FinishedAt}}</span></li>{{end}}
   </ul>
+  {{else}}<p class="empty">No jobs yet. Scans run on schedule, or start one with <b>Scan all</b>.</p>{{end}}
 </section>
-{{end}}
-</div>
 {{end}}

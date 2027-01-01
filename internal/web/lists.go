@@ -128,7 +128,8 @@ const staleAfter = 24 * time.Hour
 // hostItem is a row of a hosts table: the host and its exposure.
 type hostItem struct {
 	*store.Host
-	X *hostExposure // nil when out of scope or not scanned
+	X   *hostExposure // nil when out of scope or not scanned
+	Sec int           // pending security updates, from the host's history
 }
 
 // hostsTable is what the hoststable template draws. Q is nil where the
@@ -152,9 +153,17 @@ func hostItems(hosts []*store.Host) []hostItem {
 
 // hostFilters are the Hosts tab's chips: key, label.
 var hostFilters = [][2]string{
-	{"kev", "known exploited"}, {"security", "fixable vulns"}, {"updates", "pending updates"},
+	{"kev", "known exploited"}, {"security", "security updates"}, {"fixable", "fixable vulns"}, {"updates", "pending updates"},
 	{"risk", "high patch risk"}, {"reboot", "need reboot"}, {"failed", "failed services"},
 	{"stale", "stale scans"}, {"unscanned", "not scanned"},
+}
+
+// withSecurity sets the pending security updates of items.
+func withSecurity(items []hostItem, sec map[string]store.SecPending) []hostItem {
+	for i := range items {
+		items[i].Sec = sec[items[i].ID].Count
+	}
+	return items
 }
 
 func (it hostItem) stale(now time.Time) bool {
@@ -178,6 +187,8 @@ func (it hostItem) matches(f string, now time.Time) bool {
 	case "kev":
 		return it.X != nil && it.X.Value.KEV > 0
 	case "security":
+		return it.Sec > 0
+	case "fixable":
 		return sc.VulnFixable > 0
 	case "updates":
 		return sc.UpdateCount > 0

@@ -20,6 +20,18 @@
 {{template "tabs" .}}
 
 {{if eq .Tab "summary"}}
+{{template "kpis" .KPIs}}
+{{if .Chart}}<div class="dash">
+{{template "chartcard" .Chart}}
+<section class="card span2">
+  <header class="card-head"><h2>Band changes</h2><a href="?tab=tasks">Tasks →</a></header>
+  {{if .Changes}}<ol class="rows">{{range .Changes}}<li>
+    <span class="muted small">{{.Day}}</span> {{template "band" .From}} → {{template "band" .To}} <span class="{{if .Better}}t-better{{else}}t-worse{{end}}">{{if .Better}}▼ better{{else}}▲ worse{{end}}</span>
+    {{with .Job}}<div class="muted small">after <a href="/jobs/{{.ID}}">{{.Kind}} #{{.ID}}</a></div>{{else}}<div class="muted small">no patch job that day: new findings or data</div>{{end}}
+  </li>{{end}}</ol>
+  {{else}}<p class="empty">The band has not changed in the last {{.Chart.Days}} days.</p>{{end}}
+</section>
+</div>{{end}}
 <dl class="facts">
   <div><dt>Kind</dt><dd>{{$h.Kind}}{{if $h.VMID}} {{$h.VMID}}{{end}}</dd></div>
   <div><dt>Node</dt><dd>{{$h.Node}}</dd></div>
@@ -81,14 +93,7 @@
   <p class="muted small">The node adds up its own exposure and every guest's: a guest that escapes lands on the node. A privileged LXC counts 1.5 times, since root inside is root on the node. Each value is the sum of every finding's chance of exploitation (EPSS), with known-exploited (KEV) findings counted as 1.</p>
 </section>
 {{end}}
-<section class="tiles">
-  <div class="tile"><b>{{len .Guests.Rows}}</b><span>guests</span></div>
-  <div class="tile"><b>{{.Roll.Updates}}</b><span>pending updates</span></div>
-  <div class="tile {{if .Roll.KEV}}hot{{end}}"><b>{{.Roll.KEV}}</b><span>known exploited</span></div>
-  <div class="tile"><b>{{.Roll.Reboot}}</b><span>need reboot</span></div>
-  <div class="tile {{if .Roll.Failed}}warm{{end}}"><b>{{.Roll.Failed}}</b><span>failed services</span></div>
-  <div class="tile"><b>{{.Roll.Unscanned}}</b><span>not scanned</span></div>
-</section>
+{{template "kpis" .NodeKPIs}}
 {{end}}
 {{with .D.Review}}
 <section class="card review">

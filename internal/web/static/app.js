@@ -10,6 +10,13 @@
   // ---- theme (applied before first paint as far as a deferred script allows) ----
   var theme = store.get("theme");
   if (theme) root.setAttribute("data-theme", theme);
+  var density = store.get("density");
+  if (density) root.setAttribute("data-density", density);
+  function toggleDensity() {
+    var next = root.getAttribute("data-density") === "compact" ? "comfortable" : "compact";
+    root.setAttribute("data-density", next);
+    store.set("density", next);
+  }
   function toggleTheme() {
     var dark = root.getAttribute("data-theme") === "dark" ||
       (!root.getAttribute("data-theme") && matchMedia("(prefers-color-scheme: dark)").matches);
@@ -177,6 +184,11 @@
     if (tt) document.body.classList.toggle("tree-open");
     else if (e.target.closest("#tree a.row")) document.body.classList.remove("tree-open");
     if (e.target.closest("[data-theme-toggle]")) toggleTheme();
+    if (e.target.closest("[data-density-toggle]")) toggleDensity();
+    // dropdown menus close on an outside click or once an item is chosen
+    document.querySelectorAll("details.menu[open]").forEach(function (m) {
+      if (!m.contains(e.target) || e.target.closest(".menu-list button, .menu-list a")) m.removeAttribute("open");
+    });
     var toast = e.target.closest(".toast[data-job]");
     if (toast) { openJob(toast.getAttribute("data-job")); toast.remove(); }
     var b = e.target.closest("[data-close-dialog]");

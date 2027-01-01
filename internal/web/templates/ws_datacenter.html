@@ -28,7 +28,7 @@
   <header class="card-head"><h2>Most exposed</h2><a href="/?tab=hosts&amp;sort=exposure">View all →</a></header>
   {{with .X}}{{if .Top}}<ol class="rows">{{range .Top}}<li>
     <a href="{{hostURL .ID}}"><b>{{.Name}}</b></a> <span class="muted small">{{.ID}}</span>
-    <span class="end">{{with .Spark}}<span class="trend">{{.}}</span>{{end}}<span class="num">≈{{.Value}}</span> {{template "band" .Band}}</span>
+    <span class="end">{{with .Spark}}<span class="trend">{{.}}</span>{{end}}<span class="num">≈{{.Value}}</span> {{template "band" .Band}} <span class="muted small" title="the part of it a pending update or an image update fixes">{{if .Fix.IsZero}}awaiting{{else}}≈{{.Fix}} fixable now{{end}}</span></span>
     {{if .Privileged}}<span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}
     {{if .Why}}<div class="muted small">{{.Why}}</div>{{else}}{{with .Reasons}}<div class="muted small">{{index . 0}}</div>{{end}}{{end}}
   </li>{{end}}</ol>
@@ -100,8 +100,9 @@
     <a href="{{$q.Href "src" "container"}}" {{if eq .Src "container"}}class="on"{{end}}>container images</a>
     <span class="sep"></span>
     <a href="{{$q.Toggle "kev" "1"}}" {{if $q.Is "kev" "1"}}class="on"{{end}}>known exploited</a>
-    <a href="{{$q.Toggle "fix" "fixable"}}" {{if $q.Is "fix" "fixable"}}class="on"{{end}}>fix available</a>
-    <a href="{{$q.Toggle "fix" "open"}}" {{if $q.Is "fix" "open"}}class="on"{{end}}>no fix yet</a>
+    <a href="{{$q.Toggle "fix" "fixable"}}" {{if $q.Is "fix" "fixable"}}class="on"{{end}} title="a pending update or an image update fixes it">fixable now</a>
+    <a href="{{$q.Toggle "fix" "awaiting"}}" {{if $q.Is "fix" "awaiting"}}class="on"{{end}} title="fixed upstream, but no fix applies here yet">awaiting a fix</a>
+    <a href="{{$q.Toggle "fix" "open"}}" {{if $q.Is "fix" "open"}}class="on"{{end}} title="no fixed version released">no fix yet</a>
     <span class="sep"></span>
     {{range .Sevs}}<a href="{{$q.Toggle "sev" .}}" {{if $q.Is "sev" .}}class="on"{{end}}>{{.}}</a>{{end}}
     {{if or .Inert .ShowInert}}<span class="sep"></span><a href="{{$q.Toggle "inert" "1"}}" {{if .ShowInert}}class="on"{{end}} title="kernel headers, and kernels in containers where no kernel of their own boots: listed, but they count for nothing">{{if .ShowInert}}showing inert findings{{else}}{{.Inert}} inert hidden{{end}}</a>{{end}}
@@ -118,7 +119,7 @@
   <td data-l="EPSS" class="num">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
   <td data-l="Source">{{if .OS}}<span class="badge b-none">OS</span>{{end}} {{if .InImage}}<span class="badge b-none">container</span>{{end}}</td>
   <td data-l="Where" class="wrap small">{{range $i, $h := .Hosts}}{{if $i}}, {{end}}<a href="{{$h.Href}}">{{$h.Name}}{{with $h.Container}}/{{.}}{{end}}</a>{{end}}</td>
-  <td data-l="Fix">{{if eq .Fixed (len .Hosts)}}<span class="badge st-ok">fix available</span>{{else if .Fixed}}<span class="badge st-degraded">{{.Fixed}} of {{len .Hosts}}</span>{{else}}<span class="badge st-degraded">open</span>{{end}}</td>
+  <td data-l="Fix">{{if eq .Fixed (len .Hosts)}}<span class="badge st-ok">fixable now</span>{{else if .Fixed}}<span class="badge st-degraded">{{.Fixed}} of {{len .Hosts}} now</span>{{else if .Awaiting}}<span class="badge st-degraded">awaiting</span>{{else}}<span class="badge st-degraded">open</span>{{end}}{{with .Holds}}<div class="muted small">{{join . "; "}}</div>{{end}}</td>
   <td data-l="Summary" class="wrap small">{{.Summary}}<div class="muted">{{join .Packages ", "}}</div></td>
 </tr>{{end}}
 </tbody>
@@ -154,7 +155,7 @@
   <td data-l="Host"><a href="{{hostURL .Host.ID}}?tab=containers">{{.Host.Name}}</a></td>
   <td data-l="Image" class="wrap small">{{.ImageRef}}</td>
   <td data-l="Managed by" class="small">{{if eq .Managed "run"}}docker run{{if .Adopt.OK}} <a href="{{.Href}}#adopt" class="badge st-ok" title="convert to a compose deployment">adopt</a>{{end}}{{else}}{{.Managed}}{{with .SystemdUnit}}<div class="muted">{{.}}</div>{{end}}{{end}}</td>
-  <td data-l="Image update">{{if eq .UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq .UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{or .UpdateStatus "unknown"}}</span>{{end}}</td>
+  <td data-l="Image update">{{if eq .UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq .UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{or .UpdateStatus "unknown"}}</span>{{end}}{{with .Hold}} <span class="badge" title="{{.}}">awaiting a fix</span>{{end}}</td>
   <td data-l="Class">{{template "cclass" .}}</td>
   <td data-l="Exposure">{{if .Band}}{{template "band" .Band}} <span class="muted">≈{{.X}}</span>{{else}}<span class="muted">none</span>{{end}}</td>
   <td data-l="CVEs">{{if .Scanned}}{{if .VulnTotal}}{{with index .Counts "critical"}}<span class="badge sev-critical">{{.}}</span> {{end}}{{with index .Counts "high"}}<span class="badge sev-high">{{.}}</span> {{end}}<span class="muted small">{{.VulnTotal}} total{{if .KEV}} · {{.KEV}} KEV{{end}}</span>{{else}}<span class="badge st-ok">none known</span>{{end}}{{else if .ScanError}}<span class="badge st-failed" title="{{.ScanError}}">not scanned</span>{{else}}<span class="muted">pending</span>{{end}}</td>

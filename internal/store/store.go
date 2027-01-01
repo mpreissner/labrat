@@ -187,6 +187,8 @@ var addedColumns = []struct{ table, column, decl string }{
 	{"containers", "owner", "TEXT NOT NULL DEFAULT ''"},         // orchestrator labels: home-assistant, swarm, …
 	{"container_images", "runtime", "TEXT NOT NULL DEFAULT 'docker'"},
 	{"container_images", "title", "TEXT NOT NULL DEFAULT ''"}, // org.opencontainers.image.title
+	{"host_daily", "fix_score", "REAL NOT NULL DEFAULT -1"},   // the fixable-now part of score; -1: recorded before it was
+	{"host_daily", "fix_kev", "INTEGER NOT NULL DEFAULT 0"},   // KEV findings fixable now
 }
 
 // addColumn adds a column to a table unless it is already there.

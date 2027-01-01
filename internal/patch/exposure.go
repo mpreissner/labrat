@@ -89,8 +89,11 @@ func scanExposure(ctx context.Context, st *store.Store, scanID int64, imgs image
 	}
 	inContainer := hostInContainer(ctx, st, sc.HostID)
 	for _, v := range vulns {
-		f := risk.Finding{CVSS: v.CVSSScore, EPSS: v.EPSS, KEV: v.KEV, Fixable: v.Status == store.VulnFixed,
+		f := risk.Finding{CVSS: v.CVSSScore, EPSS: v.EPSS, KEV: v.KEV, Fixable: v.Status != store.VulnOpen,
 			ID: v.Ref(), Version: v.Version, Fix: v.Fix, Inert: risk.InertAll(v.Packages, inContainer)}
+		if v.Status == store.VulnUnoffered {
+			f.Hold = HoldNotOffered
+		}
 		if len(v.Packages) > 0 {
 			f.Pkg = v.Packages[0]
 		}
@@ -108,11 +111,56 @@ func scanExposure(ctx context.Context, st *store.Store, scanID int64, imgs image
 		if err != nil {
 			return risk.Exposure{}, err
 		}
-		in.Containers = append(in.Containers, risk.ContainerInput{
-			Name: c.Name, Running: c.State == "running", Escape: c.Escape, Findings: fs,
-		})
+		in.Containers = append(in.Containers, containerInput(c, fs))
 	}
 	return risk.HostExposure(in), nil
+}
+
+// Why a fix that exists cannot be applied.
+const (
+	HoldNotOffered = "fixed upstream, not offered to this host"
+	HoldMaintainer = "awaiting a new image from the maintainer"
+	HoldPinned     = "pinned by digest"
+	HoldUnknown    = "image source unknown"
+	HoldDisabled   = "updates disabled for this container"
+)
+
+// ContainerHold is why no action labrat offers gets c a newer image, or ""
+// when one does: an off-the-shelf image whose tag moved or that has a newer
+// version to bump to, or a custom image, which a rebuild refreshes. A moved
+// tag does not prove the new image has the fix; it is the one action there
+// is, and the next scan shows what it fixed.
+func ContainerHold(c store.Container) string {
+	if c.OptOut {
+		return HoldDisabled
+	}
+	switch c.UpdateClass {
+	case containers.ClassCustom:
+		return ""
+	case containers.ClassPinned:
+		return HoldPinned
+	case containers.ClassUnknown:
+		return HoldUnknown
+	}
+	switch c.UpdateStatus {
+	case containers.StatusOutdated:
+		return ""
+	case containers.StatusPinned:
+		return HoldPinned
+	case containers.StatusLocal, containers.StatusUnknown, "":
+		if c.UpdateClass != containers.ClassOffShelf {
+			return HoldUnknown
+		}
+	}
+	if c.TagPatch != "" || c.TagNext != "" {
+		return ""
+	}
+	return HoldMaintainer
+}
+
+// containerInput is c with its image's findings, for scoring.
+func containerInput(c store.Container, fs []risk.Finding) risk.ContainerInput {
+	return risk.ContainerInput{Name: c.Name, Running: c.State == "running", Escape: c.Escape, Findings: fs, Hold: ContainerHold(c)}
 }
 
 // hostInContainer reports whether a host is an LXC, where no kernel of its
@@ -223,18 +271,22 @@ func (r *Runner) hostContext(ctx context.Context, sc *store.Scan) *llm.HostConte
 		if err != nil || len(fs) == 0 {
 			continue
 		}
-		in := risk.ContainerInput{Name: c.Name, Running: c.State == "running", Escape: c.Escape, Findings: fs}
+		in := containerInput(c, fs)
+		v, fix := risk.ContainerSplit(in)
 		f := llm.ContainerFact{
-			Name: c.Name, Image: c.ImageRef, Running: in.Running, Escape: c.Escape, Value: risk.ContainerValue(in),
-			Outdated: c.UpdateStatus == containers.StatusOutdated,
+			Name: c.Name, Image: c.ImageRef, Running: in.Running, Escape: c.Escape, Value: v, Fix: fix,
+			Outdated: c.UpdateStatus == containers.StatusOutdated, Hold: in.Hold,
 		}
 		for _, x := range fs {
 			if x.Inert != "" {
 				continue
 			}
-			if x.Fixable {
+			switch {
+			case x.Fixable && in.Hold == "":
 				f.Fixable++
-			} else {
+			case x.Fixable:
+				f.Awaiting++
+			default:
 				f.Unfixed++
 			}
 			if x.KEV {
@@ -261,9 +313,23 @@ func NewContainerScorer(st *store.Store) *ContainerScorer {
 // Value returns c's exposure; zero when its image has no findings or they
 // cannot be read.
 func (s *ContainerScorer) Value(ctx context.Context, c store.Container) risk.Value {
+	v, _, _ := s.Split(ctx, c)
+	return v
+}
+
+// Split returns c's exposure, its fixable-now share and, when fixes in its
+// image exist but none is applicable, why (see ContainerHold).
+func (s *ContainerScorer) Split(ctx context.Context, c store.Container) (total, fix risk.Value, hold string) {
 	fs, err := s.imgs.get(ctx, s.st, c.ImageID)
 	if err != nil {
-		return risk.Value{}
+		return
 	}
-	return risk.ContainerValue(risk.ContainerInput{Name: c.Name, Running: c.State == "running", Escape: c.Escape, Findings: fs})
+	in := containerInput(c, fs)
+	total, fix = risk.ContainerSplit(in)
+	for _, f := range fs {
+		if f.Inert == "" && f.Fixable && in.Hold != "" {
+			return total, fix, in.Hold
+		}
+	}
+	return total, fix, ""
 }

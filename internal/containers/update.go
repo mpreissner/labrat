@@ -239,8 +239,16 @@ func AssessUpdate(imageRef string, escape []string) UpdateRisk {
 		r.Score += 10
 		r.Reasons = append(r.Reasons, "other services depend on this")
 	}
-	if len(escape) > 0 {
-		r.Reasons = append(r.Reasons, "escape-prone: "+strings.Join(escape, ", "))
+	var prone []string
+	for _, f := range escape {
+		if f == "net-host" {
+			r.Reasons = append(r.Reasons, "shares the host network")
+			continue
+		}
+		prone = append(prone, f)
+	}
+	if len(prone) > 0 {
+		r.Reasons = append(r.Reasons, "escape-prone: "+strings.Join(prone, ", "))
 	}
 	r.Score = min(r.Score, 100)
 	return r

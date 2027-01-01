@@ -1,6 +1,6 @@
 # Exposure vs. action: objective scores, honest calls to action
 
-Status: draft, awaiting approval. Target: 0.2.1.
+Status: approved 2027-01-01; built on `fix/exposure-actionability`. Target: 0.2.1.
 
 ## Why
 
@@ -74,7 +74,7 @@ image, no image action fixes it. Given that, the container decides:
 | `custom` | always: a rebuild with an upgraded base or packages picks the fix up | — |
 | `pinned` | never: the owner pinned the digest | "pinned by digest" |
 | `unknown`, local-only | never | "image source unknown" |
-| opted out (`labrat.update=false`) or self-guarded | never | "updates disabled for this container" |
+| opted out (`labrat.update=false`) | never | "updates disabled for this container" |
 
 Notes:
 
@@ -218,3 +218,17 @@ Where it applies:
   fix: scan the candidate image before updating. This needs a pull, so it
   belongs with the trivy or registry work.
 - Reachability hints, such as a package that no running process loads.
+
+## Implementation notes
+
+- Self-guarded containers (labrat's own) are **not** held. labrat will not
+  update itself, but a newer labrat image is still a fix you can apply now
+  (pull the release and restart the quadlet), so its fixable findings stay
+  fixable now. The hold is also computed from the stored container alone,
+  and the self-guard is runtime configuration.
+- `host_daily.fix_score` defaults to -1 for rows written before this change.
+  History sums a day to -1 while any host on it has such a row, and the
+  trend chart draws its dashed "fixable now" line only from the first day
+  that has a value.
+- `network` = host is labelled "shares the host network" in update risk
+  reasons and review prompts, and is no longer listed as escape-prone.

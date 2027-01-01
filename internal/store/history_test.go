@@ -184,3 +184,36 @@ func TestSecurityPending(t *testing.T) {
 		t.Errorf("got %+v", got)
 	}
 }
+
+// Rows written before fix_score existed read as -1, not as nothing fixable,
+// and a day with any such host sums to -1.
+func TestHistoryFixScoreUnknown(t *testing.T) {
+	ctx := context.Background()
+	st := openTest(t)
+	if _, err := st.db.ExecContext(ctx, `INSERT INTO host_daily(host_id,day,scan_id,score,band,os_fixable,os_open,ctr_fixable,ctr_open,kev,updates,security,reboot,failed,os_score,ctr_score)
+		VALUES('lxc/old','2026-12-01',1,2,'high',0,0,0,0,0,0,0,0,0,2,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertHostDay(ctx, HostDay{HostID: "vm/new", Day: "2026-12-01", Score: 1, Band: "medium", FixScore: 0.5, FixKEV: 1}); err != nil {
+		t.Fatal(err)
+	}
+	one, err := st.History(ctx, []string{"vm/new"}, "2026-12-01", "2026-12-01")
+	if err != nil || len(one) != 1 || one[0].FixScore != 0.5 || one[0].FixKEV != 1 {
+		t.Fatalf("new host: %+v %v", one, err)
+	}
+	old, err := st.History(ctx, []string{"lxc/old"}, "2026-12-01", "2026-12-01")
+	if err != nil || len(old) != 1 || old[0].FixScore != -1 {
+		t.Fatalf("old row: %+v %v", old, err)
+	}
+	both, err := st.History(ctx, []string{"lxc/old", "vm/new"}, "2026-12-01", "2026-12-01")
+	if err != nil || len(both) != 1 || both[0].FixScore != -1 {
+		t.Fatalf("mixed day: %+v %v", both, err)
+	}
+	if _, err := st.UpsertHostDay(ctx, HostDay{HostID: "lxc/old", Day: "2026-12-02", Score: 2, Band: "high"}); err != nil {
+		t.Fatal(err)
+	}
+	both, _ = st.History(ctx, []string{"lxc/old", "vm/new"}, "2026-12-02", "2026-12-02")
+	if len(both) != 1 || both[0].FixScore != 0.5 {
+		t.Errorf("after rescan: %+v", both)
+	}
+}

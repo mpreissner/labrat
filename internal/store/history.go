@@ -60,6 +60,8 @@ type HostDay struct {
 	Score      float64 `json:"score"`
 	OSScore    float64 `json:"os_score"`
 	CtrScore   float64 `json:"ctr_score"`
+	FixScore   float64 `json:"fix_score"` // the part of score fixable now; -1 if not recorded
+	FixKEV     int     `json:"fix_kev"`   // KEV findings fixable now
 	Band       string  `json:"band"`
 	OSFixable  int     `json:"os_fixable"`
 	OSOpen     int     `json:"os_open"`
@@ -97,13 +99,14 @@ func (s *Store) UpsertHostDay(ctx context.Context, d HostDay) (prev string, err 
 }
 
 func upsertDay(ctx context.Context, tx *sql.Tx, d HostDay) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO host_daily(host_id,day,scan_id,score,band,os_fixable,os_open,ctr_fixable,ctr_open,kev,updates,security,reboot,failed,os_score,ctr_score)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err := tx.ExecContext(ctx, `INSERT INTO host_daily(host_id,day,scan_id,score,band,os_fixable,os_open,ctr_fixable,ctr_open,kev,updates,security,reboot,failed,os_score,ctr_score,fix_score,fix_kev)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(host_id,day) DO UPDATE SET scan_id=excluded.scan_id,score=excluded.score,band=excluded.band,os_fixable=excluded.os_fixable,
 		os_open=excluded.os_open,ctr_fixable=excluded.ctr_fixable,ctr_open=excluded.ctr_open,kev=excluded.kev,updates=excluded.updates,
-		security=excluded.security,reboot=excluded.reboot,failed=excluded.failed,os_score=excluded.os_score,ctr_score=excluded.ctr_score`,
+		security=excluded.security,reboot=excluded.reboot,failed=excluded.failed,os_score=excluded.os_score,ctr_score=excluded.ctr_score,
+		fix_score=excluded.fix_score,fix_kev=excluded.fix_kev`,
 		d.HostID, d.Day, d.ScanID, d.Score, d.Band, d.OSFixable, d.OSOpen, d.CtrFixable, d.CtrOpen, d.KEV, d.Updates, d.Security,
-		min(d.Reboot, 1), d.Failed, d.OSScore, d.CtrScore)
+		min(d.Reboot, 1), d.Failed, d.OSScore, d.CtrScore, d.FixScore, d.FixKEV)
 	return err
 }
 
@@ -165,6 +168,12 @@ func (s *Store) History(ctx context.Context, hostIDs []string, from, to string) 
 			sum.Score += d.Score
 			sum.OSScore += d.OSScore
 			sum.CtrScore += d.CtrScore
+			if d.FixScore < 0 || sum.FixScore < 0 {
+				sum.FixScore = -1 // a host not yet recorded by this version
+			} else {
+				sum.FixScore += d.FixScore
+			}
+			sum.FixKEV += d.FixKEV
 			sum.OSFixable += d.OSFixable
 			sum.OSOpen += d.OSOpen
 			sum.CtrFixable += d.CtrFixable
@@ -204,12 +213,12 @@ func (s *Store) HostDays(ctx context.Context, hostID, from string) ([]HostDay, e
 	return out, rows.Err()
 }
 
-const dayCols = `host_id,day,scan_id,score,band,os_fixable,os_open,ctr_fixable,ctr_open,kev,updates,security,reboot,failed,os_score,ctr_score`
+const dayCols = `host_id,day,scan_id,score,band,os_fixable,os_open,ctr_fixable,ctr_open,kev,updates,security,reboot,failed,os_score,ctr_score,fix_score,fix_kev`
 
 func scanDay(r interface{ Scan(...any) error }) (HostDay, error) {
 	var d HostDay
 	err := r.Scan(&d.HostID, &d.Day, &d.ScanID, &d.Score, &d.Band, &d.OSFixable, &d.OSOpen, &d.CtrFixable, &d.CtrOpen,
-		&d.KEV, &d.Updates, &d.Security, &d.Reboot, &d.Failed, &d.OSScore, &d.CtrScore)
+		&d.KEV, &d.Updates, &d.Security, &d.Reboot, &d.Failed, &d.OSScore, &d.CtrScore, &d.FixScore, &d.FixKEV)
 	return d, err
 }
 
@@ -225,9 +234,12 @@ type storedExposure struct {
 
 type counts struct {
 	Fixable  int     `json:"fixable"`
+	Awaiting int     `json:"awaiting"`
 	Unfixed  int     `json:"unfixed"`
 	KEV      int     `json:"kev"`
 	Expected float64 `json:"expected"`
+	FixExp   float64 `json:"fix_exp"`
+	FixKEV   int     `json:"fix_kev"`
 }
 
 // ScanDay builds a host's history row for day from a stored scan: its
@@ -250,8 +262,11 @@ func scanDayRow(sc *Scan, ups []Update, day string) HostDay {
 	d := HostDay{
 		HostID: sc.HostID, Day: day, ScanID: sc.ID, Score: sc.ExposureValue, Band: sc.ExposureBand,
 		OSScore: e.OS.Expected, CtrScore: e.Containers.Expected,
-		OSFixable: e.OS.Fixable, OSOpen: e.OS.Unfixed, CtrFixable: e.Containers.Fixable, CtrOpen: e.Containers.Unfixed,
-		KEV: e.OS.KEV + e.Containers.KEV + e.Software.KEV, Updates: len(ups), Failed: len(sc.FailedServices),
+		OSFixable: e.OS.Fixable, OSOpen: e.OS.Unfixed + e.OS.Awaiting,
+		CtrFixable: e.Containers.Fixable, CtrOpen: e.Containers.Unfixed + e.Containers.Awaiting,
+		KEV:      e.OS.KEV + e.Containers.KEV + e.Software.KEV,
+		FixScore: e.OS.FixExp + e.Containers.FixExp + e.Software.FixExp,
+		FixKEV:   e.OS.FixKEV + e.Containers.FixKEV + e.Software.FixKEV, Updates: len(ups), Failed: len(sc.FailedServices),
 	}
 	if d.Band == "" {
 		d.Band = "none"

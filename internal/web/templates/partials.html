@@ -61,7 +61,7 @@
   <td data-l="Host"><a href="{{hostURL .ID}}"><b>{{.Name}}</b></a> <span class="muted">{{.ID}} · {{.Node}}</span>{{if and (ne .Status "running") (ne .Status "online")}} <span class="badge st-stopped">{{.Status}}</span>{{end}}</td>
   {{$x := .X}}{{with .Scan}}
   <td data-l="OS">{{or .OSName .Platform}}{{if eq .Status "unsupported"}} {{template "status" "unsupported"}}{{end}}</td>
-  <td data-l="Exposure">{{with $x}}{{if .Value.IsZero}}<span class="muted">none</span>{{else}}{{template "band" .Band}} <span class="muted">≈{{.Value}}</span>{{end}}{{else}}—{{end}}</td>
+  <td data-l="Exposure">{{with $x}}{{if .Value.IsZero}}<span class="muted">none</span>{{else}}{{template "band" .Band}} <span class="muted" title="≈{{.Value}} likely exploitable, ≈{{.Fix}} of it fixable now">≈{{.Value}} · {{.Fix}} now</span>{{end}}{{else}}—{{end}}</td>
   <td data-l="Updates" class="num">{{.UpdateCount}}</td>
   <td data-l="Patch risk">{{template "band" .RiskBand}} <span class="muted">{{.RiskScore}}</span></td>
   <td data-l="Vulns fixed" class="num">{{.VulnFixable}}{{if .VulnOpen}} <span class="muted">(+{{.VulnOpen}} open)</span>{{end}}</td>
@@ -93,7 +93,7 @@
     <nav class="seg" aria-label="Range"><a href="{{.Href30}}" {{if eq .Days 30}}class="on" aria-current="true"{{end}}>30d</a><a href="{{.Href90}}" {{if eq .Days 90}}class="on" aria-current="true"{{end}}>90d</a></nav>
   </header>
   {{if .SVG}}{{.SVG}}
-  <p class="legend"><span><i class="sw s-os"></i>OS packages ≈{{xp .OS}}</span><span><i class="sw s-ctr"></i>Containers ≈{{xp .Ctr}}</span><span><i class="sw-line"></i>band thresholds</span><span>▲ patch jobs</span></p>
+  <p class="legend"><span><i class="sw s-os"></i>OS packages ≈{{xp .OS}}</span><span><i class="sw s-ctr"></i>Containers ≈{{xp .Ctr}}</span>{{if ge .Fix 0.0}}<span><i class="sw-fix"></i>fixable now ≈{{xp .Fix}}</span>{{end}}<span><i class="sw-line"></i>band thresholds</span><span>▲ patch jobs</span></p>
   {{else if .HasHistory}}<p class="empty">One day of history so far. The chart fills in as daily scans run.</p>
   {{else}}<p class="empty">No history yet. Scans record a row each day; the chart starts after the next scan.</p>{{end}}
 </section>

@@ -48,14 +48,14 @@ func TestInertFindingsCountForNothing(t *testing.T) {
 	if e.Band != "high" && e.Band != "medium" || e.Value().KEV != 0 {
 		t.Errorf("an inert KEV must not make the host critical: %+v", e)
 	}
-	if !strings.Contains(e.Why, "likeliest CVE-2 in curl 8.14.1-1, fix 8.14.1-2, EPSS 60%") {
+	if !strings.Contains(e.Why, "CVE-2 in curl 8.14.1-1, fix 8.14.1-2, EPSS 60%") {
 		t.Errorf("why %q", e.Why)
 	}
 }
 
 func TestWhyNamesTheKEV(t *testing.T) {
 	e := HostExposure(HostInput{Containers: []ContainerInput{{Name: "open-webui", Running: true, Findings: []Finding{
-		{ID: "CVE-2026-111497", Pkg: "pyarrow", Version: "20.0.0", KEV: true, CVSS: 7.5, Fix: "26.0.1"},
+		{ID: "CVE-2026-111497", Pkg: "pyarrow", Version: "20.0.0", KEV: true, CVSS: 7.5, Fix: "26.0.1", Fixable: true},
 		{ID: "CVE-3", Pkg: "zlib", EPSS: 0.01},
 	}}}})
 	want := "critical: 1 known exploited (CVE-2026-111497 in pyarrow 20.0.0 in container open-webui, fix 26.0.1)"

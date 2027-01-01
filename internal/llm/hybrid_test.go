@@ -198,9 +198,10 @@ func TestExposureInReviews(t *testing.T) {
 	p := BuildSynthesisPrompt(h, sc, us, []*store.UpdateEval{low}, nil, hc)
 	for _, w := range []string{
 		"Security exposure (rule-based, every source, for context): about 1.5 likely exploitable vulnerabilities, the sum of each finding's EPSS with KEV findings counted as 1 (critical)",
-		"Container image findings (not fixed by these updates): 1 (KEV: 1)",
+		"Container image findings (not fixed by these updates): 1, 0 fixable now by a container update or rebuild, 0 awaiting a fix that no update applies (KEV: 1)",
+		"Do not recommend patching or updating for it.",
 		"privileged LXC",
-		"- agent (portainer/agent:2, running): ≈1.5 likely exploitable; 1 findings, 1 KEV, 0 fixed in newer packages; escape-prone: docker-sock; a newer image is published under its tag",
+		"- agent (portainer/agent:2, running): ≈1.5 likely exploitable, ≈0 fixable now; 1 findings, 1 KEV, 0 fixable now, 0 awaiting a fix; escape-prone: docker-sock; a newer image is published under its tag",
 	} {
 		if !strings.Contains(p, w) {
 			t.Errorf("synthesis prompt missing %q:\n%s", w, p)
@@ -220,5 +221,25 @@ func TestExposureInReviews(t *testing.T) {
 	quiet := &HostContext{Exposure: risk.HostExposure(risk.HostInput{OS: []risk.Finding{{CVSS: 5}}})}
 	if r := RulesReview(sc, us, []*store.UpdateEval{low}, quiet); len(r.Concerns) != 0 {
 		t.Errorf("rules review raises low exposure: %+v", r.Concerns)
+	}
+}
+
+// A high exposure with nothing fixable now gets a watch concern, not a call
+// to patch; an unfixed KEV finding gets a mitigation concern.
+func TestExposureConcernsAwaiting(t *testing.T) {
+	hc := &HostContext{Exposure: risk.Exposure{Expected: 2.9, Band: "high",
+		Containers: risk.Counts{Awaiting: 80, Expected: 2.9},
+		Holds:      []string{"container ost: awaiting a new image from the maintainer"}}}
+	cs := strings.Join(exposureConcerns(hc), "\n")
+	if !strings.Contains(cs, "awaiting upstream releases (container ost: awaiting a new image from the maintainer). No action now") {
+		t.Errorf("awaiting concerns:\n%s", cs)
+	}
+	if strings.Contains(strings.ToLower(cs), "patch") || strings.Contains(cs, "mitigate") {
+		t.Errorf("awaiting host told to act:\n%s", cs)
+	}
+	hc.Exposure.Containers.KEV = 1
+	hc.Exposure.Band = "critical"
+	if cs := strings.Join(exposureConcerns(hc), "\n"); !strings.Contains(cs, "mitigate them") {
+		t.Errorf("unfixed KEV concerns:\n%s", cs)
 	}
 }

@@ -1,7 +1,8 @@
 # Full-stack inventory, risk roll-up and container updates
 
 Status: approved 2026-12-31; §1 exposure revised the same day from a 0–100
-scale to expected exploitable vulnerabilities. The owner's decisions on draft 1 are
+scale to expected exploitable vulnerabilities. §2 revised 2027-01-01 after
+sampling the lab hosts (draft, awaiting approval). The owner's decisions on draft 1 are
 folded in:
 
 - Risk rolls up from the lowest level (package, venv, image) through
@@ -179,8 +180,8 @@ vulnerability data, and feeds the results into §1.
 - Updating or removing this software. labrat only recommends removal.
 - Windows. Almost everything on Windows is outside Windows Update, so it
   needs its own design built on the registry Uninstall keys and winget.
-- Conda, Ruby gems, Cargo, Composer, project `node_modules`, jars and Go
-  binaries. See *Later*.
+- Conda, Ruby gems, Cargo, Composer, project `node_modules` in homes and
+  jars. See *Later*. (Go binaries and npm apps were added in revision 2.)
 - Container filesystems. Image scanning covers them, and the collector
   prunes container storage.
 
@@ -324,6 +325,118 @@ collector shows "not collected", not "none found".
 - The output adds at most about 2 MB in the worst case.
 - On PVE nodes, guest disks (`/var/lib/vz`, `/var/lib/lxc`) are pruned, and
   `-xdev` keeps `/etc/pve` out.
+
+### Revision 2 (after sampling the lab, 2027-01-01)
+
+Before the build, a read-only copy of the discovery logic was run on every
+reachable Linux guest and node in the lab (3 nodes, the LXCs and the VMs with
+a guest agent). What it found:
+
+| Kind | Found | Notes |
+|---|---|---|
+| venvs | 2 real, 1 in a CI workspace | `/opt/keystone/venv` (42 pkgs); a runner's `_work/**/.venv` (66) |
+| system pip | 0 | — |
+| global npm | 0 | `/usr/share/node_modules` on two hosts is dpkg-owned |
+| npm apps in `/opt`, `/srv` | 0 | one CI workspace `node_modules` (460 pkgs) in a home |
+| Go binaries | 4 apps, 3 hosts | elastic-agent (570 MB, go1.24), nebula-sync, a custom tool and its `.bak` (go1.26) |
+| local debs | 33, 4 hosts | 23 are bookworm leftovers on a host upgraded to trixie; the rest are vendor (Intel GPU, pihole) |
+| unowned in `/opt` | 5 app dirs | curl-pipe installers, shell tools, a vendor agent |
+| runtimes outside the package manager | uv pythons on 1 host | no nvm, `/usr/local/go`, JDK or pyenv |
+| Composer, gems, Cargo, conda | 0 | — |
+
+The first pass also counted thousands of fake packages inside Docker 29's
+containerd image store, so the prune list was wrong. Revision 2 changes §2
+as follows.
+
+**Pruned paths.** Add `/var/lib/containerd`, `/var/lib/rancher`,
+`/var/lib/kubelet` and `/var/lib/incus`.
+
+**Go binaries (now in scope).** Go is the largest blind spot the sample
+found: vendor agents ship as static binaries, and their dependencies carry
+CVEs that no distro scan sees.
+
+- **Candidates:** every unowned executable (both sources) that is an ELF file,
+  recognised by the first four bytes `\177ELF`, read with `head -c 4`.
+  Nothing is executed.
+- **Extraction:** `grep -a -E '^(path|mod|dep|=>)<TAB>'` (a literal tab) prints the module lines
+  Go embeds as plain text, and `grep -a -o -m1 -E 'go1\.[0-9]+(\.[0-9]+)?'`
+  gives the toolchain version. Both GNU grep and busybox (Alpine, checked on
+  a real host) accept `-a`. A binary with no `path` line is not a Go binary,
+  or was built without module info, and stays a plain unowned executable.
+- **Section** `go_bins`: path, go version, main module, main version. Section
+  `go_mods`: path, module, version (a `=>` line replaces the module before
+  it). `(devel)` versions are kept in the inventory but not matched.
+- **Matching:** `pkg:golang/<module>@<v>` for each module and
+  `pkg:golang/stdlib@v<go version>` for the toolchain, in the same SBOM as
+  PyPI and npm. The stdlib version comes from a heuristic, so it is checked
+  against `go version -m` on a real binary (at build time, on the dev
+  machine) before the code is merged.
+- **Bounds:** files over 1 GB are skipped with `@@ERR`. Go extraction gets 30 s
+  of the 90 s stage budget; whatever is left unread is reported with
+  `@@TRUNC go_bins`.
+- **`/opt` depth** goes from 3 to 6, because vendor agents nest their
+  components (`/opt/Elastic/Agent/data/elastic-agent-*/components/`).
+
+**Grouping unowned executables.** Deeper `/opt` search would flood the
+warnings, so unowned files under one `/opt/<name>` directory become a
+**single warning** ("12 unexpected executables in /opt/Elastic, 1 running").
+Acknowledging the group stores every file's hash, and a change to any of
+them raises the group again. Files elsewhere stay one warning each. A
+running file still makes its group a high warning.
+
+**Hashing large files.** sha256 is still computed only under 256 MB. Above
+that, the acknowledgement key is `size:mtime`, so a changed 570 MB agent
+still raises the warning again.
+
+**npm apps (widened).** In addition to global prefixes, the collector looks
+for `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock` and
+`pnpm-lock.yaml` at depth 1–4 under `/opt`, `/srv`, `/usr/local/lib` and
+`/var/www`, skipping any inside `node_modules`.
+
+- A lockfile whose directory the package manager owns is skipped.
+- The collector sends lockfiles back raw between `@@FILE <path> <bytes>` and
+  `@@END` lines, at most 4 MB each and 16 MB in total, and Go parses them
+  (npm lockfile v1–v3, yarn v1 and berry, pnpm). A lockfile over the limit
+  falls back to reading the `package.json` files one level under its
+  `node_modules`.
+- The prefix in `npm_pkgs` is the lockfile's directory; the UI shows these as
+  "npm app" beside "npm global".
+
+**Build workspaces.** A venv whose path contains a directory that also holds
+`.git`, or sits under a CI runner's `_work`, gets `env_kind` `workspace`. It
+is inventoried and its CVEs count toward exposure like any venv, because
+code in a workspace does run, but it is labeled "build workspace" in the UI
+so it is not mistaken for a deployed app. `node_modules` in home directories
+stays pruned.
+
+**Local packages: obsolete versus vendor.** `local_pkgs` gains a fourth
+field, `origin`:
+
+- **obsolete:** the package's maintainer (`dpkg-query -W -f '${Maintainer}'`,
+  `rpm -q --qf '%{VENDOR}'`, apk `m:` in the installed database) belongs to
+  the distribution or Proxmox (`@debian.org`, `@lists.debian.org`,
+  `@ubuntu.com`, `@canonical.com`, `@proxmox.com`, `@alpinelinux.org`,
+  Red Hat, Oracle, Rocky). These are leftovers of a release upgrade. The
+  warning says "left from an older release, remove" and names the packages.
+- **vendor:** anything else. This keeps the "No update source" warning.
+
+The UI lists the two separately. The review synthesis gets the obsolete
+count as a cleanup item, not a risk item.
+
+**Still out of scope, with the sample as the reason:**
+
+- Runtimes installed outside the package manager (nvm, `/usr/local/go`, JDK
+  tarballs, pyenv). None were found. uv's managed pythons are covered
+  indirectly: a venv built on one records its version in `pyvenv.cfg`.
+- Composer, Ruby gems, Cargo, conda: none found.
+- Jars: only one non-distro jar was found, inside the elastic-agent tree.
+
+These stay in *Later* and return if a later scan's unowned list shows them.
+
+**Storage.** `software.kind` gains `go` (one row per module, `location` the
+binary path, the main module flagged in `detail`). `env_kind` gains
+`workspace` and `npm-app`. `detail` for `local-pkg` gains `origin`. Nothing
+else changes.
 
 ---
 
@@ -596,6 +709,12 @@ Added at the user's request, to clean up orphaned leftovers.
   finding-mapping test with canned Trivy JSON; a `scan.sh` run over a fixture
   tree (fake venv, npm prefix, unowned binary); acknowledgement tests (hidden
   while the hash is unchanged, shown again when it changes).
+- **§2 revision 2:** Go buildinfo parsing from canned `grep` output
+  (`=>` replacement, `(devel)`, no module info); lockfile parsers for npm
+  v1–v3, yarn v1 and berry, pnpm, with the size fallback; `/opt` grouping and
+  group acknowledgement; `size:mtime` keys over 256 MB; origin
+  classification by maintainer; a fixture-tree run that includes a
+  containerd store and proves it is pruned.
 - **§3:** classification table tests (pinned, local build, own namespace,
   renamed); update-risk tests (stateful `latest` excluded from bulk);
   script-generation tests in which names and paths are validated before they
@@ -612,8 +731,10 @@ Added at the user's request, to clean up orphaned leftovers.
 ## Later
 
 - On Docker hosts, run `trivy rootfs` over `/` mounted read-only in the
-  existing Trivy container, to add Go binaries, jars and project
-  `node_modules`.
+  existing Trivy container, to add jars and project `node_modules`.
+- Runtimes installed outside the package manager (nvm/fnm, `/usr/local/go`,
+  JDK tarballs, pyenv), with an end-of-life warning; Composer, Ruby gems,
+  Cargo and conda. None were found in the 2027-01-01 sample.
 - Update actions for venvs and held packages.
 - Pruning old images after an update has held for N days.
 - Updating bare `docker run` containers.

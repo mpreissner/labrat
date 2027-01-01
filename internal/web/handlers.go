@@ -272,6 +272,8 @@ type hostDetail struct {
 	// Containers seen by the latest scan; ImageVulns holds the worst
 	// findings per image ID (at most maxImageVulns), ImageVulnMore the rest's count.
 	Containers    []store.Container
+	CViews        []containerView
+	CSum          containerSummary
 	ImageVulns    map[string][]store.ImageVuln
 	ImageVulnMore map[string]int
 }
@@ -294,6 +296,10 @@ func (s *Server) loadHost(ctx context.Context, id string) (*hostDetail, error) {
 		if d.Containers, err = s.Store.Containers(ctx, h.Scan.ID); err != nil {
 			return nil, err
 		}
+		if d.CViews, err = s.containerViews(ctx, id, d.Containers); err != nil {
+			return nil, err
+		}
+		d.CSum = summarizeContainers(d.CViews)
 		d.ImageVulns, d.ImageVulnMore = map[string][]store.ImageVuln{}, map[string]int{}
 		for _, c := range d.Containers {
 			if _, ok := d.ImageVulns[c.ImageID]; ok || !c.Scanned {
@@ -487,10 +493,11 @@ func (s *Server) containerPage(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	var c *store.Container
+	var c *containerView
 	for i := range cs {
 		if cs[i].ID == r.PathValue("cid") {
-			c = &cs[i]
+			v := viewContainer(cs[i], s.Store.ContainerExcluded(ctx, id, cs[i].Name))
+			c = &v
 		}
 	}
 	if c == nil {
@@ -509,12 +516,14 @@ func (s *Server) containerPage(w http.ResponseWriter, r *http.Request) {
 			vulns = vulns[:maxImageVulns]
 		}
 	}
+	active, busy := s.Store.ActiveJob(ctx, id)
 	tabs := []tab{{"summary", "Summary", 0}}
 	if c.Scanned {
 		tabs = append(tabs, tab{"vulns", "Vulnerabilities", len(vulns) + more})
 	}
 	s.render(w, r, "ws_container.html", map[string]any{
 		"Title": c.Name, "Host": h, "C": c, "Vulns": vulns, "More": more, "Tabs": tabs, "Tab": pickTab(r, tabs),
+		"Busy": busy && active.Kind != patch.KindReview, "PVE": s.PVE != nil,
 	})
 }
 
@@ -553,7 +562,7 @@ func optionsFromForm(r *http.Request) patch.Options {
 	// The page's scan: a partial apply is refused if the host was rescanned
 	// since, because the package list shown may have changed.
 	scanID, _ := strconv.ParseInt(r.FormValue("scan_id"), 10, 64)
-	return patch.Options{
+	opts := patch.Options{
 		Refresh:     r.FormValue("refresh") == "1",
 		NoSnapshot:  r.FormValue("no_snapshot") == "1",
 		Reboot:      r.FormValue("reboot"),
@@ -565,10 +574,14 @@ func optionsFromForm(r *http.Request) patch.Options {
 		Set:          r.FormValue("set"),
 		ScanID:       scanID,
 	}
+	containerOptions(r, &opts)
+	return opts
 }
 
 var jobActions = map[string]string{
 	"scan": patch.KindScan, "apply": patch.KindApply, "rollback": patch.KindRollback, "review": patch.KindReview,
+	"containers-update": patch.KindContainerUpdate, "containers-rollback": patch.KindContainerRollback,
+	"containers-remove": patch.KindContainerRemove,
 }
 
 func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
@@ -594,6 +607,19 @@ func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
 		}
 		redirectMsg(w, r, "/", "msg", "Host removed")
 		return
+	case "container-exclude", "container-include":
+		excl := action == "container-exclude"
+		name, err := s.setContainerExcluded(r.Context(), id, r.FormValue("cid"), excl)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		verb := "included in"
+		if excl {
+			verb = "excluded from"
+		}
+		redirectMsg(w, r, back+"?tab=containers", "msg", name+" "+verb+" container updates")
+		return
 	}
 	kind, ok := jobActions[action]
 	if !ok {
@@ -601,7 +627,7 @@ func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	opts := optionsFromForm(r)
-	if kind == patch.KindApply && opts.NoSnapshot && r.FormValue("ack_no_snapshot") != "1" {
+	if needsSnapshotAck(kind) && opts.NoSnapshot && r.FormValue("ack_no_snapshot") != "1" {
 		redirectMsg(w, r, back, "err", "Confirm that you accept patching without a snapshot")
 		return
 	}
@@ -646,7 +672,7 @@ func (s *Server) jobLogFragment(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
-	s.fragment(w, http.StatusOK, "ws_datacenter.html", "joblog", map[string]any{"Job": j, "Logs": logs})
+	s.fragment(w, http.StatusOK, "ws_datacenter.html", "joblog", map[string]any{"Job": j, "Logs": logs, "CanRollBack": patch.CanRollBackContainers(j)})
 }
 
 // ---- settings ----
@@ -679,7 +705,9 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		"TrivyImg":   s.Store.Setting(ctx, "trivy_image"),
 		"TrivyDef":   containers.DefaultTrivyImage,
 		"TrivyOK":    s.Runner.Trivy != nil && s.Runner.Trivy.Available(),
+		"OwnNS":      s.Store.Setting(ctx, patch.SettingOwnNamespaces),
 	}
+	data["CExcl"], _ = s.Store.AllContainerExclusions(ctx)
 	if data["Keep"] == "" {
 		data["Keep"] = "2"
 	}
@@ -803,7 +831,14 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 			if err = set("containers", mode); err == nil {
 				err = set("trivy_image", img)
 			}
+			if err == nil {
+				ns := containers.ParseNamespaces(r.FormValue("own_namespaces"))
+				err = set(patch.SettingOwnNamespaces, strings.Join(ns, "\n"))
+			}
 		}
+	case "container-include":
+		err = s.Store.SetContainerExcluded(ctx, r.FormValue("host_id"), r.FormValue("name"), false)
+		msg = "Container included in updates"
 	case "password":
 		if !CheckAdminPassword(ctx, s.Store, r.FormValue("current")) {
 			err = errors.New("current password is wrong")

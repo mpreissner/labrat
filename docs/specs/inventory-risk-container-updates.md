@@ -405,22 +405,50 @@ IDs, or "all eligible".
    compose` or `docker-compose`).
 2. **Snapshot** the guest, as a normal apply does. It uses the same per-node
    concurrency limit, so there is no update storm.
-3. For each compose project, in one detached script (the `detach.sh`
-   pattern, so a dropped SSH session does not kill it):
+3. For each compose project, in one script run over the normal remote
+   runner with a 30-minute limit. *As built this does not use the
+   `detach.sh` wrapper:* recreating containers does not restart the guest's
+   SSH daemon or network the way a package apply can, and `pull` and
+   `up -d` are idempotent, so a dropped session is recovered by running the
+   job again. The script:
    - record each service's current image ID;
    - `docker compose -p P --project-directory D -f F… pull --ignore-buildable S…`;
    - `docker compose -p P --project-directory D -f F… up -d --no-deps S…`.
 4. **Health:** wait up to 3 minutes for each recreated container to be
    `running` and, if it has a healthcheck, `healthy`. If any is not, the job
    is **degraded**.
-5. **Rollback (degraded):** a *Roll back containers* action retags each
-   recorded old image ID to its reference (`docker tag <old-id> <ref>`) and
-   runs `up -d --no-deps` again. Old images are **not pruned**, so this
-   works. The existing guest-snapshot rollback remains the heavier option.
+5. **Rollback:** job kind `container-rollback`, with `from_job` naming the
+   container-update job. A *Roll back containers* button on that job's
+   dialog (shown once it has finished and recorded an old image that differs
+   from the new one, whether the job was ok or degraded) retags each recorded
+   old image ID to its reference (`docker tag <old-id> <ref>`) and runs
+   `up -d --no-deps` again. Old images are **not pruned**, so this works.
+   The existing guest-snapshot rollback remains the heavier option. The API
+   takes `{"from_job": N}` on `POST /api/v1/hosts/{id}/containers-rollback`.
 6. A rescan runs afterwards, as after an apply.
 
 labrat's own container is never updated by labrat: it is skipped because its
 image matches labrat's build.
+
+### Removing leftover containers
+
+Added at the user's request, to clean up orphaned leftovers.
+
+- **What counts as a leftover** (`OrphanReason`): compose files gone,
+  stopped (`exited`), `created` but never started, or `dead`. These get a
+  *leftover?* badge on the Containers tab. It is a hint, not a verdict:
+  any container except labrat's own can be removed from its page.
+- **Job kind `container-remove`:** takes container IDs from the latest scan.
+  It snapshots the guest first (the "skip snapshot" box needs the same
+  acknowledgement as an apply), then `docker rm -f` by ID, one at a time.
+  **Volumes are kept** (no `-v`). With *also remove images*, each image is
+  removed too when no other container uses it.
+- **Guards:** labrat's own container is refused. A running container can
+  only be removed on its own, and only after typing its name
+  (`confirm_name`); bulk removal takes stopped containers only.
+- **UI:** the Containers tab has a checkbox per leftover and *Remove
+  selected*; the container page has a Remove card with the reason.
+- A rescan runs afterwards.
 
 ### UI
 
@@ -433,6 +461,8 @@ image matches labrat's build.
 - **Patch sets (datacenter and node Security/All):** an **Include container
   updates** checkbox, off by default. Container updates then run as
   separate jobs after the host's package apply, in the same snapshot window.
+  *Deferred:* not in the first container-updates PR; bulk updates run per
+  host from the Containers tab.
 - **Settings:** the own-namespaces list, and a per-container exclude list
   that a toggle on the container page also sets.
 
@@ -445,7 +475,10 @@ image matches labrat's build.
 - New `container_exclusions (host_id, container_name)`. It is keyed by name
   because IDs change on recreate.
 - A container-update job stores `{containers:[{id,name,old_image,new_image}]}`
-  in `jobs.options` for rollback.
+  in `jobs.options` for rollback. A container-rollback job stores
+  `{from_job}`.
+- Exclusions are listed under Settings → Containers with an *Include*
+  button, and toggled from the container page.
 
 ---
 

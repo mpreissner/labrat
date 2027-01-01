@@ -257,6 +257,35 @@ func TestParseContainers(t *testing.T) {
 	}
 }
 
+func TestParseContainerCompose(t *testing.T) {
+	id := "sha256:" + strings.Repeat("b", 64)
+	out := "@@SECTION containers\n" +
+		"c1\t/web-nginx-1\tnginx:1.27\t" + id + "\trunning\tweb\tnginx\tfalse\t\tbridge\tnull\t\t/srv/web\t/srv/web/compose.yml,/srv/web/override.yml\tfalse\t1\n" +
+		"c2\t/gone-app-1\tredis:7\t" + id + "\texited\tgone\tapp\tfalse\t\tbridge\tnull\t\t/srv/gone\t/srv/gone/compose.yml\t<no value>\t0\n" +
+		"@@SECTION container_images\n" +
+		id + "\t[]\t[]\tlinux/amd64\t2024-06-01T10:00:00Z\tdocker.io/library/alpine:3.20\tsha256:base\n" +
+		"sha256:" + strings.Repeat("c", 64) + "\t[]\t[]\tlinux/amd64\t2024-06-01T10:00:00Z\t<no value>\t\n" +
+		"@@SECTION end\n"
+	r := Parse(out)
+	if len(r.Containers) != 2 {
+		t.Fatalf("got %+v", r.Containers)
+	}
+	g, w := r.Containers[0], r.Containers[1]
+	if g.Name != "gone-app-1" || !g.ComposeMissing || g.UpdateLabel != "" || g.ComposeDir != "/srv/gone" {
+		t.Errorf("gone: %+v", g)
+	}
+	if w.ComposeMissing || w.UpdateLabel != "false" || len(w.ComposeFiles) != 2 || w.ComposeFiles[1] != "/srv/web/override.yml" {
+		t.Errorf("web: %+v", w)
+	}
+	im := r.Images[0]
+	if im.Created != "2024-06-01T10:00:00Z" || im.BaseName != "docker.io/library/alpine:3.20" || im.BaseDigest != "sha256:base" {
+		t.Errorf("image: %+v", im)
+	}
+	if r.Images[1].BaseName != "" {
+		t.Errorf("no value should be empty: %+v", r.Images[1])
+	}
+}
+
 func TestIdentityUIDMap(t *testing.T) {
 	if !Parse("@@SECTION uidmap\n         0          0 4294967295\n@@SECTION end\n").IdentityUIDMap {
 		t.Error("identity map should be privileged")

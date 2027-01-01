@@ -16,7 +16,56 @@
   {{with $c.SBOMNote}}<div><dt>SBOM</dt><dd class="wrap">{{.}}</dd></div>{{end}}
   {{with $c.ScanError}}<div><dt>Scan error</dt><dd class="wrap">{{.}}</dd></div>{{end}}
   <div><dt>Image ID</dt><dd class="wrap small mono">{{$c.ImageID}}</dd></div>
+  {{with $c.ImageCreated}}<div><dt>Image built</dt><dd>{{.}}</dd></div>{{end}}
+  {{with $c.BaseName}}<div><dt>Base image</dt><dd class="wrap">{{.}}{{if $c.BaseMoved}} <span class="badge st-degraded">newer base published</span>{{end}}</dd></div>{{end}}
+  {{with $c.ComposeDir}}<div><dt>Compose files</dt><dd class="wrap small mono">{{.}}{{range $c.ComposeFiles}}<div>{{.}}</div>{{end}}{{if $c.ComposeMissing}}<span class="badge st-failed">missing</span>{{end}}</dd></div>{{end}}
+  <div><dt>Update class</dt><dd>{{template "cclass" $c}}<div class="muted small wrap">{{$c.ClassReason}}</div></dd></div>
 </dl>
+
+{{range $c.Warnings}}<div class="flash warn">{{.}}</div>{{end}}
+
+<section class="card">
+  <h2>Update</h2>
+  {{if $c.Elig.OK}}
+  <form method="post" action="/hosts/{{$h.ID}}/containers-update" class="stack" hx-confirm="Pull the newer image for {{$c.Name}} and recreate it? {{join $c.Risk.Reasons "; "}}.{{if $c.Risk.Stateful}} It holds data: make sure you have a backup beyond the snapshot.{{end}}">
+    <input type="hidden" name="scan_id" value="{{$h.LastScanID}}">
+    <input type="hidden" name="cid" value="{{$c.ID}}">
+    <p>Update risk <span class="badge b-{{if ge $c.Risk.Score 55}}high{{else if ge $c.Risk.Score 25}}medium{{else}}low{{end}}">{{$c.Risk.Score}}</span> <span class="muted small">{{join $c.Risk.Reasons "; "}}</span></p>
+    {{if $c.Risk.Stateful}}<p class="warnline">This image holds data whose format can change between versions. Read the release notes first.</p>{{end}}
+    <p>labrat takes snapshot <code>labrat-&lt;timestamp&gt;</code> first, pulls {{$c.ImageRef}}, recreates compose service <code>{{$c.Service}}</code> in project <code>{{$c.Project}}</code> and waits for it to come up. The old image is kept for a rollback.</p>
+    <label class="check"><input type="checkbox" name="no_snapshot" value="1"> skip the snapshot</label>
+    <label class="check"><input type="checkbox" name="ack_no_snapshot" value="1"> I accept that skipping the snapshot leaves only the image rollback</label>
+    <button class="danger" {{if .Busy}}disabled{{end}}>Update {{$c.Name}}</button>
+  </form>
+  {{else}}
+  <p>{{if $c.Elig.Manual}}<span class="badge">manual</span> {{end}}Not updated by labrat: {{$c.Elig.Reason}}.</p>
+  {{end}}
+  {{if not $c.Self}}
+  {{if $c.Excluded}}
+  <form method="post" action="/hosts/{{$h.ID}}/container-include" class="inline"><input type="hidden" name="cid" value="{{$c.ID}}"><button>Include in container updates</button></form>
+  {{else}}
+  <form method="post" action="/hosts/{{$h.ID}}/container-exclude" class="inline"><input type="hidden" name="cid" value="{{$c.ID}}"><button>Exclude from container updates</button></form>
+  {{end}}
+  <p class="muted small">You can also label the container <code>labrat.update=false</code>.</p>
+  {{end}}
+</section>
+
+{{if not $c.Self}}
+<section class="card">
+  <h2>Remove</h2>
+  {{with $c.Orphan}}<p class="warnline">Looks like a leftover: {{.}}.</p>{{end}}
+  <form method="post" action="/hosts/{{$h.ID}}/containers-remove" class="stack" hx-confirm="Remove {{$c.Name}} from {{$h.Name}}? Its volumes are kept.">
+    <input type="hidden" name="scan_id" value="{{$h.LastScanID}}">
+    <input type="hidden" name="cid" value="{{$c.ID}}">
+    <p>labrat takes a snapshot, then runs <code>docker rm -f</code>. Named volumes and bind mounts are never removed.{{if $c.ComposeDir}}{{if not $c.ComposeMissing}} Its compose files still exist, so <code>docker compose up</code> would bring it back.{{end}}{{end}}</p>
+    {{if $c.Running}}<label>{{$c.Name}} is {{$c.State}}. Type its name to confirm<input name="confirm_name" autocomplete="off" required></label>{{end}}
+    <label class="check"><input type="checkbox" name="remove_images" value="1"> also remove its image when nothing else uses it</label>
+    <label class="check"><input type="checkbox" name="no_snapshot" value="1"> skip the snapshot</label>
+    <label class="check"><input type="checkbox" name="ack_no_snapshot" value="1"> I accept that skipping the snapshot means no rollback</label>
+    <button class="danger" {{if .Busy}}disabled{{end}}>Remove {{$c.Name}}</button>
+  </form>
+</section>
+{{end}}
 {{else if eq .Tab "vulns"}}
 {{template "imagevulnstable" .Vulns}}
 {{with .More}}<p class="muted small">and {{.}} more not shown.</p>{{end}}

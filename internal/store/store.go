@@ -154,6 +154,16 @@ var addedColumns = []struct{ table, column, decl string }{
 	{"scans", "exposure", "TEXT NOT NULL DEFAULT '{}'"},
 	{"scans", "privileged", "INTEGER NOT NULL DEFAULT 0"},      // privileged LXC (uid map is the identity)
 	{"containers", "escape_flags", "TEXT NOT NULL DEFAULT ''"}, // comma-separated escape-prone settings
+	{"containers", "update_class", "TEXT NOT NULL DEFAULT ''"}, // off-the-shelf | pinned | custom | unknown
+	{"containers", "class_reason", "TEXT NOT NULL DEFAULT ''"},
+	{"containers", "compose_dir", "TEXT NOT NULL DEFAULT ''"},
+	{"containers", "compose_files", "TEXT NOT NULL DEFAULT '[]'"}, // JSON list
+	{"containers", "compose_missing", "INTEGER NOT NULL DEFAULT 0"},
+	{"containers", "opt_out", "INTEGER NOT NULL DEFAULT 0"},    // labrat.update=false
+	{"containers", "base_moved", "INTEGER NOT NULL DEFAULT 0"}, // OCI base image updated upstream
+	{"container_images", "created", "TEXT NOT NULL DEFAULT ''"},
+	{"container_images", "base_name", "TEXT NOT NULL DEFAULT ''"},
+	{"container_images", "base_digest", "TEXT NOT NULL DEFAULT ''"},
 }
 
 // addColumn adds a column to a table unless it is already there.
@@ -929,6 +939,13 @@ func (s *Store) ClaimJob(ctx context.Context, id int64) (bool, error) {
 
 func (s *Store) SetJobSnapshot(ctx context.Context, id int64, snap string) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET snapshot=? WHERE id=?`, snap, id)
+	return err
+}
+
+// SetJobOptions replaces a job's stored options: a container update records
+// the images it replaced, for rollback.
+func (s *Store) SetJobOptions(ctx context.Context, id int64, options any) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE jobs SET options=? WHERE id=?`, mustJSON(options), id)
 	return err
 }
 

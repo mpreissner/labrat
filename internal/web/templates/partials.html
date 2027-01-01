@@ -70,3 +70,5 @@
 </tr>{{end}}
 </tbody>
 </table>{{end}}
+
+{{define "cclass"}}{{if eq .UpdateClass "off-the-shelf"}}<span class="badge" title="{{.ClassReason}}">off-the-shelf</span>{{else if eq .UpdateClass "pinned"}}<span class="badge" title="{{.ClassReason}}">pinned</span>{{else if eq .UpdateClass "custom"}}<span class="badge st-degraded" title="{{.ClassReason}}">custom</span>{{else}}<span class="badge" title="{{.ClassReason}}">unknown</span>{{end}}{{end}}

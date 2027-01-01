@@ -93,7 +93,10 @@ func seed(t *testing.T, st *store.Store) {
 		t.Fatal(err)
 	}
 	if err := st.PutContainers(ctx, id, []store.Container{{ID: "c1", Name: "proxy", ImageRef: "nginx:1.27", ImageID: img, State: "running",
-		Project: "edge", Service: "proxy", UpdateStatus: "outdated", UpdateDetail: "registry has a newer nginx:1.27"}}); err != nil {
+		Project: "edge", Service: "proxy", UpdateStatus: "outdated", UpdateDetail: "registry has a newer nginx:1.27",
+		UpdateClass: "off-the-shelf", ClassReason: "public image", ComposeDir: "/srv/edge", ComposeFiles: []string{"/srv/edge/compose.yaml"}},
+		{ID: "c2", Name: "old-worker", ImageRef: "nginx:1.27", ImageID: img, State: "exited", Project: "gone", Service: "worker",
+			UpdateStatus: "current", UpdateClass: "off-the-shelf", ComposeDir: "/srv/gone", ComposeFiles: []string{"/srv/gone/compose.yaml"}, ComposeMissing: true}}); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := json.Marshal(llm.Review{Risk: "medium", Summary: "ok", Concerns: []string{"c"}, Recommendations: []string{"r"}, Model: "m", CreatedAt: time.Now().Unix()})
@@ -542,5 +545,99 @@ func TestConsole(t *testing.T) {
 	}
 	if _, body, _ := hx("/patch/security?node=pve2", nil); strings.Contains(body, `value="qemu/101"`) {
 		t.Error("node patch plan includes another node's guest")
+	}
+}
+
+func TestContainerUpdateUI(t *testing.T) {
+	ts, st, c := newTestServer(t)
+	ctx := context.Background()
+	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
+
+	_, body := get(t, c, ts.URL+"/hosts/qemu/101?tab=containers")
+	for _, want := range []string{
+		"Update 1 eligible container</button>",
+		`action="/hosts/qemu/101/containers-remove"`,
+		`name="cid" value="c2" form="rmleft"`,
+		"leftover?",
+		"off-the-shelf",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("containers tab lacks %q", want)
+		}
+	}
+	if strings.Contains(body, `value="c1" form="rmleft"`) {
+		t.Error("running container offered for leftover removal")
+	}
+
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101/containers/c1")
+	for _, want := range []string{"Update class", `action="/hosts/qemu/101/containers-update"`, "Exclude from container updates", "Type its name to confirm"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("container page lacks %q", want)
+		}
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101/containers/c2")
+	if !strings.Contains(body, "its compose files are gone") || strings.Contains(body, "Type its name to confirm") {
+		t.Error("leftover container page: want orphan reason and no name confirmation")
+	}
+
+	// Exclude and include round trip, from the container page and settings.
+	r := post(t, c, ts, "/hosts/qemu/101/container-exclude", url.Values{"cid": {"c1"}}, ts.URL)
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "msg=") {
+		t.Fatalf("exclude redirected to %q", loc)
+	}
+	if !st.ContainerExcluded(ctx, "qemu/101", "proxy") {
+		t.Fatal("proxy not excluded")
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101?tab=containers")
+	if strings.Contains(body, "eligible container</button>") {
+		t.Error("excluded container still counted as eligible")
+	}
+	_, body = get(t, c, ts.URL+"/settings")
+	if !strings.Contains(body, `name="name" value="proxy"`) {
+		t.Error("settings lacks the exclusion")
+	}
+	post(t, c, ts, "/settings/container-include", url.Values{"host_id": {"qemu/101"}, "name": {"proxy"}}, ts.URL)
+	if st.ContainerExcluded(ctx, "qemu/101", "proxy") {
+		t.Fatal("proxy still excluded after include")
+	}
+
+	// Skipping the snapshot needs the acknowledgement.
+	r = post(t, c, ts, "/hosts/qemu/101/containers-update", url.Values{"cid": {"c1"}, "no_snapshot": {"1"}}, ts.URL)
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "err=") || !strings.Contains(loc, "Confirm") {
+		t.Errorf("unacknowledged no-snapshot update redirected to %q", loc)
+	}
+	// Removing a running container needs its name.
+	r = post(t, c, ts, "/hosts/qemu/101/containers-remove", url.Values{"cid": {"c1"}}, ts.URL)
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "err=") {
+		t.Errorf("unconfirmed removal of a running container redirected to %q", loc)
+	}
+
+	// Own namespaces are saved one per line.
+	post(t, c, ts, "/settings/containers", url.Values{"mode": {"discover"}, "own_namespaces": {"ghcr.io/Me, registry.lan/team"}}, ts.URL)
+	if v := st.Setting(ctx, patch.SettingOwnNamespaces); v != "ghcr.io/me\nregistry.lan/team" {
+		t.Errorf("own namespaces = %q", v)
+	}
+}
+
+func TestContainerRollbackButton(t *testing.T) {
+	ts, st, c := newTestServer(t)
+	ctx := context.Background()
+	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
+	opts := patch.Options{Containers: []patch.ContainerChange{{ID: "c1", Name: "proxy", OldImage: "sha256:old", NewImage: "sha256:new"}}}
+	jid, _ := st.CreateJob(ctx, "qemu/101", patch.KindContainerUpdate, opts)
+	_ = st.StartJob(ctx, jid)
+	_ = st.FinishJob(ctx, jid, "ok", "")
+	_, body := get(t, c, ts.URL+"/jobs/"+strconv.FormatInt(jid, 10)+"/log")
+	if !strings.Contains(body, "Roll back containers") || !strings.Contains(body, `name="from_job" value="`+strconv.FormatInt(jid, 10)+`"`) {
+		t.Errorf("job log lacks the rollback button:\n%s", body)
+	}
+	if s := opts.Summary(); s != "proxy" {
+		t.Errorf("summary %q", s)
+	}
+	if s := (patch.Options{AllEligible: true}).Summary(); s != "all eligible" {
+		t.Errorf("summary %q", s)
+	}
+	if s := (patch.Options{FromJob: 7}).Summary(); s != "from job 7" {
+		t.Errorf("summary %q", s)
 	}
 }

@@ -91,7 +91,7 @@ func (c *Checker) Digest(ctx context.Context, ref Ref) (string, error) {
 		return e.digest, e.err
 	}
 	c.mu.Unlock()
-	d, err := c.lookup(ctx, ref)
+	d, _, err := c.lookup(ctx, ref, false)
 	if ctx.Err() != nil {
 		return "", err // don't cache a cancellation
 	}
@@ -104,54 +104,122 @@ func (c *Checker) Digest(ctx context.Context, ref Ref) (string, error) {
 	return d, err
 }
 
-func (c *Checker) lookup(ctx context.Context, ref Ref) (string, error) {
+// lookup fetches ref's manifest digest, and with get its body too.
+func (c *Checker) lookup(ctx context.Context, ref Ref, get bool) (string, []byte, error) {
 	scheme := c.Scheme
 	if scheme == "" {
 		scheme = "https"
 	}
 	u := scheme + "://" + ref.APIHost() + "/v2/" + ref.Repo + "/manifests/" + url.PathEscape(ref.Tag)
-	resp, err := c.manifest(ctx, http.MethodHead, u, "")
+	method := http.MethodHead
+	if get {
+		method = http.MethodGet
+	}
+	resp, body, err := c.manifest(ctx, method, u, "")
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	tok := ""
 	if resp.StatusCode == http.StatusUnauthorized {
 		tok, err = c.token(ctx, resp.Header.Get("Www-Authenticate"), ref)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		if resp, err = c.manifest(ctx, http.MethodHead, u, tok); err != nil {
-			return "", err
+		if resp, body, err = c.manifest(ctx, method, u, tok); err != nil {
+			return "", nil, err
 		}
 	}
-	if resp.StatusCode == http.StatusOK && resp.Header.Get("Docker-Content-Digest") == "" {
+	if resp.StatusCode == http.StatusOK && !get && resp.Header.Get("Docker-Content-Digest") == "" {
 		// some registries omit the digest on HEAD
-		if resp, err = c.manifest(ctx, http.MethodGet, u, tok); err != nil {
-			return "", err
+		if resp, body, err = c.manifest(ctx, http.MethodGet, u, tok); err != nil {
+			return "", nil, err
 		}
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return "", errors.New("tag no longer published")
+		return "", nil, errors.New("tag no longer published")
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return "", errors.New("registry requires credentials")
+		return "", nil, errors.New("registry requires credentials")
 	case http.StatusTooManyRequests:
-		return "", errors.New("registry rate limit reached")
+		return "", nil, errors.New("registry rate limit reached")
 	default:
-		return "", fmt.Errorf("registry returned %s", resp.Status)
+		return "", nil, fmt.Errorf("registry returned %s", resp.Status)
 	}
 	d := resp.Header.Get("Docker-Content-Digest")
 	if d == "" {
-		return "", errors.New("registry did not report a digest")
+		return "", nil, errors.New("registry did not report a digest")
 	}
-	return d, nil
+	return d, body, nil
 }
 
-func (c *Checker) manifest(ctx context.Context, method, u, token string) (*http.Response, error) {
+// BaseMoved reports whether an image's OCI base image (its
+// org.opencontainers.image.base.name and .base.digest labels) has been
+// republished since the image was built. The digest label may name the
+// multi-platform index or one platform's manifest, so the base counts as
+// unmoved if it matches either.
+func (c *Checker) BaseMoved(ctx context.Context, baseName, baseDigest string) (bool, error) {
+	if baseName == "" || baseDigest == "" {
+		return false, errors.New("image has no base-image labels")
+	}
+	ref, err := ParseRef(baseName)
+	if err != nil {
+		return false, err
+	}
+	if ref.Digest != "" {
+		return false, nil // base pinned by digest: it cannot move
+	}
+	key := "base " + ref.String() + " " + baseDigest
+	c.mu.Lock()
+	if e, ok := c.cache[key]; ok && time.Since(e.at) < c.TTL {
+		c.mu.Unlock()
+		return e.digest == "moved", e.err
+	}
+	c.mu.Unlock()
+	moved, err := c.baseMoved(ctx, ref, baseDigest)
+	if ctx.Err() != nil {
+		return false, err
+	}
+	v := ""
+	if moved {
+		v = "moved"
+	}
+	c.mu.Lock()
+	if c.cache == nil {
+		c.cache = map[string]digestEntry{}
+	}
+	c.cache[key] = digestEntry{v, err, time.Now()}
+	c.mu.Unlock()
+	return moved, err
+}
+
+func (c *Checker) baseMoved(ctx context.Context, ref Ref, baseDigest string) (bool, error) {
+	d, body, err := c.lookup(ctx, ref, true)
+	if err != nil {
+		return false, err
+	}
+	if d == baseDigest {
+		return false, nil
+	}
+	var idx struct {
+		Manifests []struct {
+			Digest string `json:"digest"`
+		} `json:"manifests"`
+	}
+	if json.Unmarshal(body, &idx) == nil {
+		for _, m := range idx.Manifests {
+			if m.Digest == baseDigest {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+func (c *Checker) manifest(ctx context.Context, method, u, token string) (*http.Response, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, u, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	req.Header.Set("Accept", manifestAccept)
 	if token != "" {
@@ -159,11 +227,11 @@ func (c *Checker) manifest(ctx context.Context, method, u, token string) (*http.
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<20))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	resp.Body.Close()
-	return resp, nil
+	return resp, body, nil
 }
 
 // token fetches an anonymous pull token from a Bearer challenge.

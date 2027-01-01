@@ -122,12 +122,23 @@ if command -v docker >/dev/null 2>&1; then
   if docker info >/dev/null 2>&1; then
     ids=$(docker ps -aq --no-trunc 2>/dev/null)
     if [ -n "$ids" ]; then
-      docker inspect --format "$(printf '{{.Id}}\t{{.Name}}\t{{.Config.Image}}\t{{.Image}}\t{{.State.Status}}\t{{index .Config.Labels "com.docker.compose.project"}}\t{{index .Config.Labels "com.docker.compose.service"}}\t{{.HostConfig.Privileged}}\t{{.HostConfig.PidMode}}\t{{.HostConfig.NetworkMode}}\t{{json .HostConfig.CapAdd}}\t{{range .Mounts}}{{.Source}} {{end}}')" $ids 2>/dev/null
+      docker inspect --format "$(printf '{{.Id}}\t{{.Name}}\t{{.Config.Image}}\t{{.Image}}\t{{.State.Status}}\t{{index .Config.Labels "com.docker.compose.project"}}\t{{index .Config.Labels "com.docker.compose.service"}}\t{{.HostConfig.Privileged}}\t{{.HostConfig.PidMode}}\t{{.HostConfig.NetworkMode}}\t{{json .HostConfig.CapAdd}}\t{{range .Mounts}}{{.Source}} {{end}}\t{{index .Config.Labels "com.docker.compose.project.working_dir"}}\t{{index .Config.Labels "com.docker.compose.project.config_files"}}\t{{index .Config.Labels "labrat.update"}}')" $ids 2>/dev/null |
+      while IFS= read -r line; do
+        # Field 15: 1 if every compose file still exists, 0 if one is gone.
+        cf=$(printf '%s\n' "$line" | cut -f14)
+        ok=
+        case "$cf" in ''|'<no value>') ;; *)
+          ok=1; set -f; o=$IFS; IFS=,
+          for f in $cf; do [ -f "$f" ] || ok=0; done
+          IFS=$o; set +f ;;
+        esac
+        printf '%s\t%s\n' "$line" "$ok"
+      done
     fi
     sec container_images
     if [ -n "$ids" ]; then
       imgs=$(docker inspect --format '{{.Image}}' $ids 2>/dev/null | sort -u)
-      [ -n "$imgs" ] && docker image inspect --format "$(printf '{{.Id}}\t{{json .RepoTags}}\t{{json .RepoDigests}}\t{{.Os}}/{{.Architecture}}')" $imgs 2>/dev/null
+      [ -n "$imgs" ] && docker image inspect --format "$(printf '{{.Id}}\t{{json .RepoTags}}\t{{json .RepoDigests}}\t{{.Os}}/{{.Architecture}}\t{{.Created}}\t{{with .Config}}{{index .Labels "org.opencontainers.image.base.name"}}{{end}}\t{{with .Config}}{{index .Labels "org.opencontainers.image.base.digest"}}{{end}}')" $imgs 2>/dev/null
     fi
   else
     echo "@@ERR docker is installed but its daemon is not reachable"

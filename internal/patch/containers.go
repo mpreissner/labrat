@@ -29,6 +29,11 @@ const (
 	vulnDetailFresh = 7 * 24 * time.Hour
 )
 
+// SettingOwnNamespaces lists registry namespaces (one per line) whose images
+// are built in-house: they are never updated in place, only flagged for a
+// rebuild.
+const SettingOwnNamespaces = "containers_own_namespaces"
+
 // ContainerMode returns the configured container scan mode.
 func (r *Runner) ContainerMode(ctx context.Context) string {
 	switch m := r.Store.Setting(ctx, "containers"); m {
@@ -65,7 +70,8 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 	var meta []store.ContainerImage
 	for _, im := range cr.Images {
 		imgs[im.ID] = im
-		meta = append(meta, store.ContainerImage{ID: im.ID, RepoTags: im.RepoTags, RepoDigests: im.RepoDigests, Platform: im.Platform})
+		meta = append(meta, store.ContainerImage{ID: im.ID, RepoTags: im.RepoTags, RepoDigests: im.RepoDigests, Platform: im.Platform,
+			Created: im.Created, BaseName: im.BaseName, BaseDigest: im.BaseDigest})
 	}
 	for _, c := range cr.Containers {
 		if _, ok := imgs[c.ImageID]; !ok { // image vanished between the two docker calls
@@ -81,6 +87,8 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 	type key struct{ ref, id string }
 	checked := map[key][3]string{}
 	statusCount := map[string]int{}
+	ownNS := containers.ParseNamespaces(r.Store.Setting(ctx, SettingOwnNamespaces))
+	baseMoved := map[string]bool{} // image ID → its base image has a newer build
 	rows := make([]store.Container, 0, len(cr.Containers))
 	for _, c := range cr.Containers {
 		k := key{c.ImageRef, c.ImageID}
@@ -93,9 +101,21 @@ func (r *Runner) scanContainers(ctx context.Context, jobID, scanID int64, t remo
 			checked[k] = res
 		}
 		statusCount[res[0]]++
+		im := imgs[c.ImageID]
+		class, reason := containers.Classify(c.ImageRef, im.RepoDigests, res[0], ownNS)
+		moved, seen := baseMoved[c.ImageID]
+		if !seen && class == containers.ClassCustom && im.BaseName != "" && im.BaseDigest != "" && r.Registry != nil {
+			var err error
+			if moved, err = r.Registry.BaseMoved(ctx, im.BaseName, im.BaseDigest); err != nil {
+				moved = false
+			}
+			baseMoved[c.ImageID] = moved
+		}
 		rows = append(rows, store.Container{
 			ID: c.ID, Name: c.Name, ImageRef: c.ImageRef, ImageID: c.ImageID, State: c.State, Project: c.Project, Service: c.Service,
 			UpdateStatus: res[0], RemoteDigest: res[1], UpdateDetail: res[2], Escape: c.Escape,
+			UpdateClass: class, ClassReason: reason, ComposeDir: c.ComposeDir, ComposeFiles: c.ComposeFiles,
+			ComposeMissing: c.ComposeMissing, OptOut: strings.EqualFold(strings.TrimSpace(c.UpdateLabel), "false"), BaseMoved: moved,
 		})
 	}
 	if err := r.Store.PutContainers(ctx, scanID, rows); err != nil {

@@ -141,14 +141,44 @@
 {{template "vulnstable" .D.Vulns}}
 
 {{else if eq .Tab "containers"}}
+{{$cs := .D.CSum}}
+{{if and $h.InScope (or $cs.Eligible $cs.Skipped $cs.Removable)}}
+<section class="card">
+  <h2>Container updates</h2>
+  {{if $cs.Eligible}}
+  <form method="post" action="/hosts/{{$h.ID}}/containers-update" class="stack" hx-confirm="{{if .Reviewing}}{{template "reviewwarn" .}} {{end}}Pull newer images and recreate {{$cs.Eligible}} container{{if ne $cs.Eligible 1}}s{{end}} on {{$h.Name}}?">
+    {{if .Reviewing}}<input type="hidden" name="cancel_review" value="1">{{end}}
+    <input type="hidden" name="scan_id" value="{{$h.LastScanID}}">
+    <input type="hidden" name="all_eligible" value="1">
+    <p>labrat takes snapshot <code>labrat-&lt;timestamp&gt;</code> first, pulls each off-the-shelf image, recreates its compose service and waits for it to come up. The old images are kept so the update can be rolled back from its task.</p>
+    <label class="check"><input type="checkbox" name="no_snapshot" value="1"> skip the snapshot</label>
+    <label class="check"><input type="checkbox" name="ack_no_snapshot" value="1"> I accept that skipping the snapshot leaves only the image rollback</label>
+    <button class="danger" {{if .Busy}}disabled{{end}}>Update {{$cs.Eligible}} eligible container{{if ne $cs.Eligible 1}}s{{end}}</button>
+  </form>
+  {{end}}
+  {{with $cs.Skipped}}<p class="muted small">Left out of the bulk update: {{join . "; "}}. Update {{if eq (len .) 1}}it{{else}}them{{end}} from the container's page.</p>{{end}}
+  {{if $cs.Removable}}
+  <form id="rmleft" method="post" action="/hosts/{{$h.ID}}/containers-remove" class="stack" hx-confirm="Remove the selected leftover containers from {{$h.Name}}? Their volumes are kept.">
+    <input type="hidden" name="scan_id" value="{{$h.LastScanID}}">
+    <p>{{$cs.Removable}} container{{if ne $cs.Removable 1}}s look{{else}} looks{{end}} like {{if ne $cs.Removable 1}}leftovers{{else}}a leftover{{end}}. Tick the ones to remove below; named volumes are never removed.</p>
+    <label class="check"><input type="checkbox" name="remove_images" value="1"> also remove their images when nothing else uses them</label>
+    <label class="check"><input type="checkbox" name="no_snapshot" value="1"> skip the snapshot</label>
+    <label class="check"><input type="checkbox" name="ack_no_snapshot" value="1"> I accept that skipping the snapshot means no rollback</label>
+    <button class="danger" {{if .Busy}}disabled{{end}}>Remove selected</button>
+  </form>
+  {{end}}
+</section>
+{{end}}
 <table class="grid">
-<thead><tr><th>Container</th><th>Image</th><th>State</th><th>Image update</th><th>CVEs</th></tr></thead>
+<thead><tr>{{if $cs.Removable}}<th></th>{{end}}<th>Container</th><th>Image</th><th>State</th><th>Image update</th><th>Update</th><th>CVEs</th></tr></thead>
 <tbody>
-{{range .D.Containers}}<tr>
-  <td data-l="Container"><a href="/hosts/{{$.D.Host.ID}}/containers/{{.ID}}">{{.Name}}</a>{{if .Project}}<div class="muted small">{{.Project}}{{with .Service}} / {{.}}{{end}}</div>{{end}}</td>
+{{range .D.CViews}}<tr>
+  {{if $cs.Removable}}<td>{{if .Removable}}<input type="checkbox" name="cid" value="{{.ID}}" form="rmleft" aria-label="Remove {{.Name}}">{{end}}</td>{{end}}
+  <td data-l="Container"><a href="/hosts/{{$.D.Host.ID}}/containers/{{.ID}}">{{.Name}}</a>{{if .Project}}<div class="muted small">{{.Project}}{{with .Service}} / {{.}}{{end}}</div>{{end}}{{with .Orphan}}<div><span class="badge st-degraded" title="{{.}}">leftover?</span></div>{{end}}</td>
   <td data-l="Image" class="wrap small">{{.ImageRef}}{{with .ImageOS}}<div class="muted">{{.}}</div>{{end}}</td>
   <td data-l="State">{{if eq .State "running"}}<span class="badge st-ok">running</span>{{else}}<span class="badge">{{.State}}</span>{{end}}</td>
   <td data-l="Image update">{{if eq .UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq .UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{.UpdateStatus}}</span>{{end}}{{with .UpdateDetail}}<div class="muted small wrap">{{.}}</div>{{end}}</td>
+  <td data-l="Update" class="wrap small">{{template "cclass" .}}{{if .Elig.OK}} <span class="badge st-ok">eligible</span>{{with .Bulk}}<div class="muted">{{.}}</div>{{end}}{{else if .Elig.Manual}} <span class="badge">manual</span><div class="muted">{{.Elig.Reason}}</div>{{else if eq .UpdateClass "custom"}}{{range .Warnings}}<div class="warnline">{{.}}</div>{{end}}{{end}}{{if .Excluded}} <span class="badge">excluded</span>{{end}}</td>
   <td data-l="CVEs">{{if .Scanned}}{{if .VulnTotal}}{{with index .Counts "critical"}}<span class="badge sev-critical">{{.}} critical</span> {{end}}{{with index .Counts "high"}}<span class="badge sev-high">{{.}} high</span> {{end}}{{with index .Counts "medium"}}<span class="badge sev-medium">{{.}} medium</span> {{end}}{{with index .Counts "low"}}<span class="badge sev-low">{{.}} low</span> {{end}}{{if .KEV}}<span class="badge sev-critical">{{.KEV}} KEV</span>{{end}}<div class="muted small">{{.Fixable}} of {{.VulnTotal}} fixed upstream{{if .MaxCVSS}}; max CVSS {{f1 .MaxCVSS}}{{end}}</div>{{else}}<span class="badge st-ok">none known</span>{{end}}{{else if .ScanError}}<span class="badge st-failed">not scanned</span><div class="muted small wrap">{{.ScanError}}</div>{{else}}<span class="muted">pending</span>{{end}}{{with .SBOMNote}}<div class="muted small">{{.}}</div>{{end}}</td>
 </tr>{{end}}
 </tbody>
@@ -205,3 +235,4 @@
 {{else if .D.Host.Scan}}{{if eq .D.Host.Scan.Status "ok"}}<p class="muted">Up to date.</p>{{end}}{{end}}{{end}}
 
 {{define "reviewwarn"}}The LLM review of {{.D.Host.Name}} is {{.ActiveJob.Status}} and will be cancelled.{{end}}
+

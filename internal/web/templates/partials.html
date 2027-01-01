@@ -15,6 +15,8 @@
 <tbody>{{range .}}{{template "jobrow" .}}{{end}}</tbody>
 </table>{{else}}<p class="muted">No jobs yet.</p>{{end}}{{end}}
 
+{{define "trend"}}{{if .Spark}}<span class="trend t-{{.Dir}}">{{.Spark}}{{with .Delta}}<small>{{.}}</small>{{end}}</span>{{end}}{{end}}
+
 {{define "vulnstable"}}{{if .}}
 <table class="grid">
 <thead><tr><th>ID</th><th>Score</th><th>KEV</th><th>EPSS</th><th>Packages</th><th>Status</th><th>Summary</th></tr></thead>
@@ -24,8 +26,8 @@
   <td data-l="Score">{{if .CVSSScore}}<span class="badge sev-{{sev .CVSSScore}}">{{f1 .CVSSScore}}</span>{{else}}{{or .Severity "—"}}{{end}}</td>
   <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">KEV</span>{{end}}</td>
   <td data-l="EPSS">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
-  <td data-l="Packages" class="wrap small">{{join .Packages ", "}}</td>
-  <td data-l="Status">{{if eq .Status "fixed"}}<span class="badge st-ok">fixed by update</span>{{else}}<span class="badge st-degraded">open</span>{{end}}</td>
+  <td data-l="Packages" class="wrap small">{{join .Packages ", "}}{{with .Version}}<div class="muted">{{.}}</div>{{end}}</td>
+  <td data-l="Status">{{if eq .Status "fixed"}}<span class="badge st-ok">fixed by update</span>{{else if eq .Status "unoffered"}}<span class="badge st-degraded" title="the distro has a fix this host is not offered yet">fix not offered</span>{{else}}<span class="badge st-failed" title="no fix published yet">open</span>{{end}}{{with .Fix}}<div class="muted small">fix {{.}}</div>{{end}}{{with .Inert}} <span class="badge" title="listed, but counts for nothing">inert: {{.}}</span>{{end}}</td>
   <td data-l="Summary" class="wrap small">{{.Summary}}</td>
 </tr>{{end}}
 </tbody>

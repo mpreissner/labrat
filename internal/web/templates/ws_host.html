@@ -28,8 +28,8 @@
   <div><dt>Tags</dt><dd>{{or (join $h.TagList ", ") "—"}}</dd></div>
   <div><dt>Scope</dt><dd>{{if $h.InScope}}in scope{{else if not $h.Present}}gone from Proxmox{{else if $h.Excluded}}excluded{{else}}tagged labrat-ignore{{end}}</dd></div>
   {{with $s}}
-  <div><dt>Packages</dt><dd>{{.PackageCount}}</dd></div>
-  <div><dt>Security exposure</dt><dd>{{template "band" (or .ExposureBand "none")}} ≈{{xp .ExposureValue}} likely exploitable</dd></div>
+  <div><dt>Packages</dt><dd>{{.PackageCount}} <span class="muted small">all checked against OSV</span></dd></div>
+  <div><dt>Security exposure</dt><dd>{{template "band" (or .ExposureBand "none")}} ≈{{xp .ExposureValue}} likely exploitable{{with $.Trend}} {{template "trend" .Score}}{{end}}{{with $.HX}}{{with .Why}}<div class="muted small">{{.}}</div>{{end}}{{end}}</dd></div>
   <div><dt>Update risk</dt><dd>{{template "band" .RiskBand}} {{.RiskScore}}/100</dd></div>
   {{if .Privileged}}<div><dt>Container mode</dt><dd><span class="badge b-high">privileged LXC</span></dd></div>{{end}}
   <div><dt>Reboot pending</dt><dd>{{if .RebootRequired}}yes{{else}}no{{end}}</dd></div>
@@ -45,8 +45,9 @@
 {{end}}
 {{with .HX}}{{if or .Expected .Total}}
 <section class="card exposure">
-  <h2>Security exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable · what an attacker could use today; update risk is what patching could break</span></h2>
+  <h2>Security exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable · what an attacker could use today; update risk is what patching could break</span>{{with $.Trend}}{{template "trend" .Score}}{{end}}</h2>
   <div class="cols">
+  <div>
   <table class="grid compact">
     <thead><tr><th>Source</th><th>Findings</th><th>Fixable</th><th>Unfixed</th><th>KEV</th><th>Likely exploitable</th></tr></thead>
     <tbody>
@@ -55,6 +56,8 @@
       <tr><td data-l="Source">Software outside the package manager</td><td data-l="Findings">{{.Software.Total}}</td><td data-l="Fixable">{{.Software.Fixable}}</td><td data-l="Unfixed">{{.Software.Unfixed}}</td><td data-l="KEV">{{.Software.KEV}}</td><td data-l="Likely exploitable">{{if .Software.Expected}}≈{{xp .Software.Expected}}{{else}}—{{end}}</td></tr>
     </tbody>
   </table>
+  {{with .Inert}}<p class="muted small">{{.}} inert finding{{if ne . 1}}s{{end}} (kernel headers, or a kernel in a container that boots none of its own) are listed but not counted.</p>{{end}}
+  </div>
   {{with .Reasons}}<div><h3>Why</h3><ul class="reasons">{{range .}}<li>{{.}}</li>{{end}}</ul></div>{{end}}
   </div>
 </section>
@@ -66,12 +69,12 @@
   <table class="grid compact">
     <thead><tr><th>Host</th><th>Exposure</th><th>Adds to node</th><th>Top reason</th></tr></thead>
     <tbody>
-    {{with .Own}}<tr><td data-l="Host"><b>{{.Name}}</b> <span class="muted small">node</span></td><td data-l="Exposure">{{template "band" .Band}} ≈{{.Value}}</td><td data-l="Adds to node">{{if .Value.Expected}}≈{{.Value}}{{else}}—{{end}}</td><td data-l="Top reason" class="wrap small">{{with .Reasons}}{{index . 0}}{{end}}</td></tr>{{end}}
+    {{with .Own}}<tr><td data-l="Host"><b>{{.Name}}</b> <span class="muted small">node</span></td><td data-l="Exposure">{{template "band" .Band}} ≈{{.Value}}</td><td data-l="Adds to node">{{if .Value.Expected}}≈{{.Value}}{{else}}—{{end}}</td><td data-l="Top reason" class="wrap small">{{if .Why}}{{.Why}}{{else}}{{with .Reasons}}{{index . 0}}{{end}}{{end}}</td></tr>{{end}}
     {{range .Guests}}<tr>
       <td data-l="Host"><a href="{{hostURL .ID}}">{{.Name}}</a>{{if .Privileged}} <span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}</td>
       <td data-l="Exposure">{{template "band" .Band}} ≈{{.Value}}</td>
       <td data-l="Adds to node">{{if .Adds.Expected}}≈{{.Adds}}{{if .Privileged}} <span class="muted small">(×1.5 privileged)</span>{{end}}{{else}}—{{end}}</td>
-      <td data-l="Top reason" class="wrap small">{{with .Reasons}}{{index . 0}}{{end}}</td>
+      <td data-l="Top reason" class="wrap small">{{if .Why}}{{.Why}}{{else}}{{with .Reasons}}{{index . 0}}{{end}}{{end}}</td>
     </tr>{{end}}
     </tbody>
   </table>
@@ -145,6 +148,7 @@
 {{template "updatestable" .}}
 
 {{else if eq .Tab "vulns"}}
+{{if or .Inert .ShowInert}}<div class="chips"><a href="?tab=vulns{{if not .ShowInert}}&amp;inert=1{{end}}" class="chip{{if .ShowInert}} on{{end}}" title="kernel headers, and kernels in a container that boots none of its own: listed, but they count for nothing">{{if .ShowInert}}hide {{.Inert}} inert{{else}}show {{.Inert}} inert{{end}}</a></div>{{end}}
 {{template "vulnstable" .D.Vulns}}
 
 {{else if eq .Tab "containers"}}

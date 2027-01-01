@@ -150,6 +150,8 @@ func (s *Server) Handler() http.Handler {
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/v1/hosts", s.apiHosts)
 	api.HandleFunc("GET /api/v1/hosts/{kind}/{name}", s.apiHost)
+	api.HandleFunc("GET /api/v1/hosts/{kind}/{name}/history", s.apiHostHistory)
+	api.HandleFunc("GET /api/v1/history", s.apiHistory)
 	api.HandleFunc("POST /api/v1/hosts/{kind}/{name}/{action}", s.apiHostAction)
 	api.HandleFunc("GET /api/v1/patch/{set}", s.apiPatchPlan)
 	api.HandleFunc("POST /api/v1/patch/{set}", s.apiPatchSubmit)

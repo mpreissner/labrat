@@ -60,6 +60,12 @@ type Finding struct {
 	EPSS    float64
 	KEV     bool
 	Fixable bool // a fix is available (a pending update, a newer package)
+	// Inert is why the finding cannot be exploited where it is installed
+	// (see Inert); an inert finding adds nothing and is counted apart.
+	Inert string
+	// What and where, for the reason line: the vulnerability (a CVE when
+	// there is one), the package and version it is in, and the fixed version.
+	ID, Pkg, Version, Fix string
 }
 
 // Value is an amount of exposure: expected exploitable vulnerabilities,
@@ -120,6 +126,9 @@ func Actionable(f Finding) bool {
 func FindingsValue(fs []Finding) Value {
 	var v Value
 	for _, f := range fs {
+		if f.Inert != "" {
+			continue
+		}
 		v.Expected += LeafValue(f)
 		if f.KEV {
 			v.KEV++
@@ -151,11 +160,17 @@ type Counts struct {
 	KEV        int     `json:"kev"`
 	Actionable int     `json:"actionable"`
 	Expected   float64 `json:"expected"`
+	Inert      int     `json:"inert,omitempty"` // left out of everything above
 }
 
+// Total is the number of findings that count: inert ones are left out.
 func (c Counts) Total() int { return c.Fixable + c.Unfixed }
 
 func (c *Counts) add(f Finding) {
+	if f.Inert != "" {
+		c.Inert++
+		return
+	}
 	if f.Fixable {
 		c.Fixable++
 	} else {
@@ -175,7 +190,7 @@ func (c Counts) Value() Value { return Value{c.Expected, c.KEV} }
 // Plus sums two tallies.
 func (c Counts) Plus(o Counts) Counts {
 	return Counts{Fixable: c.Fixable + o.Fixable, Unfixed: c.Unfixed + o.Unfixed, KEV: c.KEV + o.KEV,
-		Actionable: c.Actionable + o.Actionable, Expected: c.Expected + o.Expected}
+		Actionable: c.Actionable + o.Actionable, Expected: c.Expected + o.Expected, Inert: c.Inert + o.Inert}
 }
 
 // Exposure is a host's exposure with the facts behind it, as stored on the
@@ -191,7 +206,13 @@ type Exposure struct {
 	RunningUnowned int      `json:"running_unowned,omitempty"`
 	PrivilegedLXC  bool     `json:"privileged_lxc,omitempty"`
 	Reasons        []string `json:"reasons,omitempty"`
+	// Why is the one-line reason for the band, naming the finding behind it,
+	// e.g. "critical: 1 known exploited (CVE-… in pyarrow 20.0.0, fix 26.0.1)".
+	Why string `json:"why,omitempty"`
 }
+
+// Inert is the number of inert findings from every source.
+func (e Exposure) Inert() int { return e.OS.Inert + e.Containers.Inert + e.Software.Inert }
 
 // KEV is the number of known-exploited findings from every source.
 func (e Exposure) KEV() int { return e.OS.KEV + e.Containers.KEV + e.Software.KEV }
@@ -252,13 +273,16 @@ func HostExposure(in HostInput) Exposure {
 	e.PrivilegedLXC = in.PrivilegedLXC
 	e.Unowned, e.RunningUnowned = in.Unowned, in.RunningUnowned
 
+	var top []placed
 	for _, f := range in.OS {
 		e.OS.add(f)
+		top = append(top, placed{f, ""})
 	}
 	e.OS.Expected = FindingsValue(in.OS).Expected
 
 	for _, f := range in.Software {
 		e.Software.add(f)
+		top = append(top, placed{f, "software outside the package manager"})
 	}
 	e.Software.Expected = FindingsValue(in.Software).Expected
 
@@ -270,6 +294,7 @@ func HostExposure(in HostInput) Exposure {
 	for _, c := range in.Containers {
 		for _, f := range c.Findings {
 			e.Containers.add(f)
+			top = append(top, placed{f, "container " + c.Name})
 		}
 		v := ContainerValue(c)
 		e.Containers.Expected += v.Expected
@@ -285,6 +310,7 @@ func HostExposure(in HostInput) Exposure {
 		UnownedPoints*float64(max(in.Unowned-in.RunningUnowned, 0)), UnownedMax)
 	e.Expected = e.OS.Expected + e.Containers.Expected + e.Software.Expected + unowned
 	e.Band = e.Value().Band()
+	e.Why = why(e, top)
 
 	// reasons, worst first
 	if n := e.OS.KEV; n > 0 {
@@ -355,6 +381,65 @@ func DatacenterValue(nodes []Value) Value {
 		v = v.Add(n)
 	}
 	return v
+}
+
+// placed is a finding and where it was found ("" for OS packages).
+type placed struct {
+	f     Finding
+	where string
+}
+
+// why is the band's reason line: the known-exploited findings when there
+// are any (they make it critical), otherwise the likeliest finding.
+func why(e Exposure, fs []placed) string {
+	if e.Band == "" || e.Band == "none" {
+		return ""
+	}
+	var kev []placed
+	var best *placed
+	for i := range fs {
+		p := &fs[i]
+		if p.f.Inert != "" {
+			continue
+		}
+		if p.f.KEV {
+			kev = append(kev, *p)
+		}
+		if LeafValue(p.f) > 0 && (best == nil || LeafValue(p.f) > LeafValue(best.f)) {
+			best = p
+		}
+	}
+	if len(kev) > 0 {
+		sort.SliceStable(kev, func(a, b int) bool { return kev[a].f.CVSS > kev[b].f.CVSS })
+		more := ""
+		if len(kev) > 1 {
+			more = fmt.Sprintf(", and %d more", len(kev)-1)
+		}
+		return fmt.Sprintf("%s: %s (%s%s)", e.Band, plural(len(kev), "known exploited", "known exploited"), describe(kev[0]), more)
+	}
+	line := fmt.Sprintf("%s: ≈%s likely exploitable", e.Band, FormatExpected(e.Expected))
+	if best != nil {
+		line += fmt.Sprintf("; likeliest %s, EPSS %.0f%%", describe(*best), best.f.EPSS*100)
+	}
+	return line
+}
+
+// describe names a finding: "CVE-… in pyarrow 20.0.0 in container x, fix 26.0.1".
+func describe(p placed) string {
+	s := p.f.ID
+	if s == "" {
+		s = "a finding"
+	}
+	if p.f.Pkg != "" {
+		s += " in " + strings.TrimSpace(p.f.Pkg+" "+p.f.Version)
+	}
+	if p.where != "" {
+		s += " in " + p.where
+	}
+	if p.f.Fix != "" {
+		s += ", fix " + p.f.Fix
+	}
+	return s
 }
 
 func plural(n int, one, many string) string {

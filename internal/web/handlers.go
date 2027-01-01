@@ -190,18 +190,26 @@ func (s *Server) datacenter(w http.ResponseWriter, r *http.Request, hosts, scope
 	switch sel {
 	case "summary":
 		data["Active"], data["Waiting"] = s.activeJobs(ctx), s.Runner.Waiting()
-		data["X"] = exposureRollup(hosts)
+		x := exposureRollup(hosts)
+		for i := range x.Top {
+			if tr := s.historyTrends(ctx, []string{x.Top[i].ID}); tr != nil {
+				x.Top[i].Spark = tr.Score.Spark
+			}
+		}
+		data["X"], data["Trend"] = x, s.historyTrends(ctx, hostIDs(scoped))
+		data["ScoringBanner"] = s.scoringBanner(ctx)
 	case "vulns":
 		src := r.URL.Query().Get("src")
 		if src != srcOS && src != srcContainer {
 			src = ""
 		}
-		roll, more, err := s.vulnRollup(ctx, hosts, src)
+		showInert := r.URL.Query().Get("inert") == "1"
+		roll, more, inert, err := s.vulnRollup(ctx, hosts, src, showInert)
 		if err != nil {
 			s.fail(w, r, err)
 			return
 		}
-		data["Roll"], data["RollMore"], data["Src"] = roll, more, src
+		data["Roll"], data["RollMore"], data["Src"], data["Inert"], data["ShowInert"] = roll, more, src, inert, showInert
 	case "tasks":
 		data["Title"] = "Tasks"
 		jobs, err := s.Store.Jobs(ctx, "", 200)
@@ -284,6 +292,36 @@ type hostDetail struct {
 
 const maxImageVulns = 200
 
+// markInert flags the findings that count for nothing on this host: kernel
+// headers, and kernels in a container, which boots none of its own.
+func markInert(vs []*store.Vuln, inContainer bool) {
+	for _, v := range vs {
+		v.Inert = risk.InertAll(v.Packages, inContainer)
+	}
+}
+
+func countInert(vs []*store.Vuln) (n int) {
+	for _, v := range vs {
+		if v.Inert != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// hideInert drops inert findings and returns how many it dropped.
+func hideInert(vs []*store.Vuln) ([]*store.Vuln, int) {
+	out, n := vs[:0:0], 0
+	for _, v := range vs {
+		if v.Inert != "" {
+			n++
+			continue
+		}
+		out = append(out, v)
+	}
+	return out, n
+}
+
 func (s *Server) loadHost(ctx context.Context, id string) (*hostDetail, error) {
 	h, err := s.Store.Host(ctx, id)
 	if err != nil {
@@ -297,6 +335,7 @@ func (s *Server) loadHost(ctx context.Context, id string) (*hostDetail, error) {
 		if d.Vulns, err = s.Store.ScanVulns(ctx, h.Scan.ID); err != nil {
 			return nil, err
 		}
+		markInert(d.Vulns, h.Kind == "lxc")
 		if d.Containers, err = s.Store.Containers(ctx, h.Scan.ID); err != nil {
 			return nil, err
 		}
@@ -352,6 +391,17 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	}
 	h := d.Host
 	isNode := h.Kind == "node"
+	showInert := r.URL.Query().Get("inert") == "1"
+	var inert int
+	if showInert {
+		for _, v := range d.Vulns {
+			if v.Inert != "" {
+				inert++
+			}
+		}
+	} else {
+		d.Vulns, inert = hideInert(d.Vulns)
+	}
 	var guests []*store.Host
 	var roll totals
 	var nodeX *nodeExposure
@@ -393,8 +443,8 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	if h.Scan != nil {
 		tabs = append(tabs, tab{"updates", "Updates", len(d.Updates)})
 	}
-	if len(d.Vulns) > 0 {
-		tabs = append(tabs, tab{"vulns", "Vulnerabilities", len(d.Vulns)})
+	if len(d.Vulns) > 0 || inert > 0 {
+		tabs = append(tabs, tab{"vulns", "Vulnerabilities", len(d.Vulns) - countInert(d.Vulns)})
 	}
 	if len(d.Containers) > 0 {
 		tabs = append(tabs, tab{"containers", "Containers", len(d.Containers)})
@@ -412,7 +462,7 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"Title": h.Name, "D": d, "Tabs": tabs, "Tab": sel, "Guests": guests, "Roll": roll, "NodeX": nodeX,
 		"Busy": busy && !reviewing, "Reviewing": reviewing, "ActiveJob": active, "LLM": s.llmEnabled(ctx),
-		"SelfHost": s.Runner.IsSelfHost(id), "SelfLimits": selfLimits,
+		"SelfHost": s.Runner.IsSelfHost(id), "SelfLimits": selfLimits, "Inert": inert, "ShowInert": showInert,
 		"Sets": map[string]int{
 			store.SetAll:      len(d.Updates),
 			store.SetSecurity: len(store.FilterSet(d.Updates, store.SetSecurity)),
@@ -421,6 +471,7 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.Scan != nil {
 		data["HX"] = risk.ParseExposure(h.Scan.Exposure)
+		data["Trend"] = s.historyTrends(ctx, []string{h.ID})
 	}
 	switch sel {
 	case "snapshots":
@@ -826,6 +877,13 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 	var err error
 	msg := "Saved"
 	switch r.PathValue("section") {
+	case "scoring-banner":
+		if err := set(settingScoringBannerSeen, "1"); err != nil {
+			redirectMsg(w, r, "/", "err", err.Error())
+			return
+		}
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
 	case "llm":
 		p := r.FormValue("provider")
 		switch p {

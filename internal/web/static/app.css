@@ -169,3 +169,7 @@ body:not(.console) footer{text-align:center;color:var(--muted);font-size:12px;pa
   #workspace table.grid td[colspan]::before{content:none}
   #toasts{bottom:50px}
 }
+.trend{display:inline-flex;align-items:center;gap:6px;vertical-align:middle;color:var(--muted);font-size:12px;font-weight:normal}
+.trend .spark{width:72px;height:18px}
+.tile .trend{display:flex;margin-top:2px}
+.trend.t-better small{color:var(--ok)}.trend.t-worse small{color:var(--bad)}

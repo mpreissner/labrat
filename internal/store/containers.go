@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS containers (
 );
 CREATE INDEX IF NOT EXISTS containers_image ON containers(image_id);
 -- Containers kept out of updates, by name: a recreated container gets a new ID.
+-- Tags a registry repository lists, cached so scans stay cheap.
+CREATE TABLE IF NOT EXISTS registry_tags (
+  repo TEXT PRIMARY KEY,                   -- registry/repository
+  tags TEXT NOT NULL DEFAULT '[]',
+  fetched_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS container_exclusions (
   host_id TEXT NOT NULL,
   name TEXT NOT NULL,
@@ -73,15 +79,16 @@ type ContainerImage struct {
 	Created     string
 	BaseName    string
 	BaseDigest  string
+	Source      string // org.opencontainers.image.source
 }
 
 // PutImages records images seen in a scan.
 func (s *Store) PutImages(ctx context.Context, imgs []ContainerImage) error {
 	for _, im := range imgs {
-		_, err := s.db.ExecContext(ctx, `INSERT INTO container_images(id,repo_tags,repo_digests,platform,created,base_name,base_digest,seen_at) VALUES(?,?,?,?,?,?,?,?)
+		_, err := s.db.ExecContext(ctx, `INSERT INTO container_images(id,repo_tags,repo_digests,platform,created,base_name,base_digest,source,seen_at) VALUES(?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(id) DO UPDATE SET repo_tags=excluded.repo_tags,repo_digests=excluded.repo_digests,platform=excluded.platform,
-			created=excluded.created,base_name=excluded.base_name,base_digest=excluded.base_digest,seen_at=excluded.seen_at`,
-			im.ID, mustJSON(nonNil(im.RepoTags)), mustJSON(nonNil(im.RepoDigests)), im.Platform, im.Created, im.BaseName, im.BaseDigest, now())
+			created=excluded.created,base_name=excluded.base_name,base_digest=excluded.base_digest,source=excluded.source,seen_at=excluded.seen_at`,
+			im.ID, mustJSON(nonNil(im.RepoTags)), mustJSON(nonNil(im.RepoDigests)), im.Platform, im.Created, im.BaseName, im.BaseDigest, im.Source, now())
 		if err != nil {
 			return err
 		}
@@ -264,7 +271,19 @@ type Container struct {
 	OptOut         bool `json:"opt_out,omitempty"` // labeled labrat.update=false
 	// BaseMoved: the image's OCI base image has been updated upstream.
 	BaseMoved bool `json:"base_moved,omitempty"`
+	// Version bumps: the newest tag in each group, where the tag is set
+	// (literal, env, default or manual), the file and variable, the key
+	// shared by services that move together, and why a bump is manual.
+	TagPatch  string `json:"tag_patch,omitempty"`
+	TagNext   string `json:"tag_next,omitempty"`
+	TagMajor  string `json:"tag_major,omitempty"`
+	TagSource string `json:"tag_source,omitempty"`
+	TagFile   string `json:"tag_file,omitempty"`
+	TagVar    string `json:"tag_var,omitempty"`
+	TagKey    string `json:"tag_key,omitempty"`
+	TagNote   string `json:"tag_note,omitempty"`
 	// image analysis (on read)
+	ImageSource  string         `json:"image_source,omitempty"`
 	ImageCreated string         `json:"image_created,omitempty"`
 	BaseName     string         `json:"base_name,omitempty"`
 	ImageOS      string         `json:"image_os,omitempty"`
@@ -288,10 +307,12 @@ func (s *Store) PutContainers(ctx context.Context, scanID int64, cs []Container)
 	defer tx.Rollback()
 	for _, c := range cs {
 		_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO containers(scan_id,id,name,image_ref,image_id,state,project,service,update_status,remote_digest,update_detail,escape_flags,
-			update_class,class_reason,compose_dir,compose_files,compose_missing,opt_out,base_moved)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, scanID, c.ID, c.Name, c.ImageRef, c.ImageID, c.State, c.Project, c.Service,
+			update_class,class_reason,compose_dir,compose_files,compose_missing,opt_out,base_moved,
+			tag_patch,tag_next,tag_major,tag_source,tag_file,tag_var,tag_key,tag_note)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, scanID, c.ID, c.Name, c.ImageRef, c.ImageID, c.State, c.Project, c.Service,
 			c.UpdateStatus, c.RemoteDigest, c.UpdateDetail, strings.Join(c.Escape, ","),
-			c.UpdateClass, c.ClassReason, c.ComposeDir, mustJSON(nonNil(c.ComposeFiles)), b2i(c.ComposeMissing), b2i(c.OptOut), b2i(c.BaseMoved))
+			c.UpdateClass, c.ClassReason, c.ComposeDir, mustJSON(nonNil(c.ComposeFiles)), b2i(c.ComposeMissing), b2i(c.OptOut), b2i(c.BaseMoved),
+			c.TagPatch, c.TagNext, c.TagMajor, c.TagSource, c.TagFile, c.TagVar, c.TagKey, c.TagNote)
 		if err != nil {
 			return err
 		}
@@ -303,7 +324,8 @@ func (s *Store) PutContainers(ctx context.Context, scanID int64, cs []Container)
 // counts, sorted by compose project then name.
 func (s *Store) Containers(ctx context.Context, scanID int64) ([]Container, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT c.id,c.name,c.image_ref,c.image_id,c.state,c.project,c.service,c.update_status,c.remote_digest,c.update_detail,c.escape_flags,
-		c.update_class,c.class_reason,c.compose_dir,c.compose_files,c.compose_missing,c.opt_out,c.base_moved,COALESCE(i.created,''),COALESCE(i.base_name,''),
+		c.update_class,c.class_reason,c.compose_dir,c.compose_files,c.compose_missing,c.opt_out,c.base_moved,
+		c.tag_patch,c.tag_next,c.tag_major,c.tag_source,c.tag_file,c.tag_var,c.tag_key,c.tag_note,COALESCE(i.source,''),COALESCE(i.created,''),COALESCE(i.base_name,''),
 		COALESCE(i.os,''),COALESCE(i.sbom_note,''),COALESCE(NULLIF(i.match_error,''),i.sbom_error,''),COALESCE(i.matched_at,0)
 		FROM containers c LEFT JOIN container_images i ON i.id=c.image_id WHERE c.scan_id=?`, scanID)
 	if err != nil {
@@ -315,7 +337,7 @@ func (s *Store) Containers(ctx context.Context, scanID int64) ([]Container, erro
 		var escape, files string
 		if err := rows.Scan(&c.ID, &c.Name, &c.ImageRef, &c.ImageID, &c.State, &c.Project, &c.Service, &c.UpdateStatus, &c.RemoteDigest,
 			&c.UpdateDetail, &escape, &c.UpdateClass, &c.ClassReason, &c.ComposeDir, &files, &c.ComposeMissing, &c.OptOut, &c.BaseMoved,
-			&c.ImageCreated, &c.BaseName, &c.ImageOS, &c.SBOMNote, &c.ScanError, &c.MatchedAt); err != nil {
+			&c.TagPatch, &c.TagNext, &c.TagMajor, &c.TagSource, &c.TagFile, &c.TagVar, &c.TagKey, &c.TagNote, &c.ImageSource, &c.ImageCreated, &c.BaseName, &c.ImageOS, &c.SBOMNote, &c.ScanError, &c.MatchedAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -429,5 +451,30 @@ func (s *Store) SetContainerExcluded(ctx context.Context, hostID, name string, e
 	} else {
 		_, err = s.db.ExecContext(ctx, `DELETE FROM container_exclusions WHERE host_id=? AND name=?`, hostID, name)
 	}
+	return err
+}
+
+// RegistryTags returns a repository's cached tag list and when it was fetched.
+func (s *Store) RegistryTags(ctx context.Context, repo string) ([]string, time.Time, error) {
+	var tags string
+	var at int64
+	err := s.db.QueryRowContext(ctx, `SELECT tags,fetched_at FROM registry_tags WHERE repo=?`, repo).Scan(&tags, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, time.Time{}, ErrNotFound
+	}
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(tags), &out); err != nil {
+		return nil, time.Time{}, err
+	}
+	return out, time.Unix(at, 0), nil
+}
+
+// PutRegistryTags caches a repository's tag list.
+func (s *Store) PutRegistryTags(ctx context.Context, repo string, tags []string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO registry_tags(repo,tags,fetched_at) VALUES(?,?,?)
+		ON CONFLICT(repo) DO UPDATE SET tags=excluded.tags,fetched_at=excluded.fetched_at`, repo, mustJSON(nonNil(tags)), now())
 	return err
 }

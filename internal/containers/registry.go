@@ -32,8 +32,12 @@ type Checker struct {
 	// Scheme is "https" unless a test sets it.
 	Scheme string
 
+	// TagCache, when set, keeps tag lists between restarts.
+	TagCache TagStore
+
 	mu    sync.Mutex
 	cache map[string]digestEntry
+	tags  map[string]tagEntry
 }
 
 type digestEntry struct {

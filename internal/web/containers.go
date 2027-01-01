@@ -23,6 +23,16 @@ type containerView struct {
 	Excluded bool
 	Self     bool // labrat's own container: never updated or removed here
 	Running  bool
+	// Version bumps: the verdict and risk of moving to the patch and the
+	// next release tag, and where to read the release notes.
+	PatchElig, NextElig containers.Eligibility
+	PatchRisk, NextRisk containers.UpdateRisk
+	ReleaseNotes        string
+}
+
+// HasTags: the scan found a newer version tag of any kind.
+func (v containerView) HasTags() bool {
+	return v.TagPatch != "" || v.TagNext != "" || v.TagMajor != ""
 }
 
 // Removable: a leftover labrat offers to remove in bulk (not running).
@@ -42,6 +52,13 @@ func viewContainer(c store.Container, excluded bool) containerView {
 	}
 	if v.Elig.OK {
 		v.Bulk = patch.BulkSkip(c)
+	}
+	if v.HasTags() {
+		v.PatchElig = patch.BumpEligibility(c, excluded, containers.BumpPatch)
+		v.NextElig = patch.BumpEligibility(c, excluded, containers.BumpNext)
+		v.PatchRisk = patch.BumpRisk(c, containers.BumpPatch)
+		v.NextRisk = patch.BumpRisk(c, containers.BumpNext)
+		v.ReleaseNotes = containers.ReleaseNotesURL(c.ImageSource)
 	}
 	if c.UpdateClass == containers.ClassCustom {
 		v.Warnings = containers.RebuildWarnings(c.Fixable, c.BaseName, c.BaseMoved)
@@ -66,6 +83,7 @@ type containerSummary struct {
 	Eligible  int      // in a bulk update
 	Skipped   []string // "name: reason" for containers updatable only on their own
 	Removable int
+	Patchable int // in a bulk patch bump
 }
 
 func summarizeContainers(vs []containerView) containerSummary {
@@ -80,12 +98,16 @@ func summarizeContainers(vs []containerView) containerSummary {
 		if v.Removable() {
 			sum.Removable++
 		}
+		if v.PatchElig.OK {
+			sum.Patchable++
+		}
 	}
 	return sum
 }
 
 // containerOptions reads a container job's form fields: cid (repeatable),
-// all_eligible, remove_images and from_job.
+// all_eligible, remove_images, from_job, bump, read_notes and
+// confirm_restore.
 func containerOptions(r *http.Request, opts *patch.Options) {
 	_ = r.ParseForm()
 	for _, id := range r.Form["cid"] {
@@ -96,11 +118,15 @@ func containerOptions(r *http.Request, opts *patch.Options) {
 	opts.AllEligible = r.FormValue("all_eligible") == "1"
 	opts.RemoveImages = r.FormValue("remove_images") == "1"
 	opts.FromJob, _ = strconv.ParseInt(r.FormValue("from_job"), 10, 64)
+	opts.Bump = r.FormValue("bump")
+	opts.ReadNotes = r.FormValue("read_notes") == "1"
+	opts.ConfirmRestore = r.FormValue("confirm_restore") == "1"
 }
 
 // needsSnapshotAck: skipping the snapshot of these jobs must be confirmed.
 func needsSnapshotAck(kind string) bool {
-	return kind == patch.KindApply || kind == patch.KindContainerUpdate || kind == patch.KindContainerRemove
+	return kind == patch.KindApply || kind == patch.KindContainerUpdate || kind == patch.KindContainerRemove ||
+		kind == patch.KindContainerBump
 }
 
 // setContainerExcluded excludes or includes a container of the host's

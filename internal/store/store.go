@@ -164,6 +164,15 @@ var addedColumns = []struct{ table, column, decl string }{
 	{"container_images", "created", "TEXT NOT NULL DEFAULT ''"},
 	{"container_images", "base_name", "TEXT NOT NULL DEFAULT ''"},
 	{"container_images", "base_digest", "TEXT NOT NULL DEFAULT ''"},
+	{"container_images", "source", "TEXT NOT NULL DEFAULT ''"}, // org.opencontainers.image.source
+	{"containers", "tag_patch", "TEXT NOT NULL DEFAULT ''"},    // newest tag on the same release line
+	{"containers", "tag_next", "TEXT NOT NULL DEFAULT ''"},     // newest tag on the next release line
+	{"containers", "tag_major", "TEXT NOT NULL DEFAULT ''"},    // newest tag on a later major line
+	{"containers", "tag_source", "TEXT NOT NULL DEFAULT ''"},   // literal | env | default | manual
+	{"containers", "tag_file", "TEXT NOT NULL DEFAULT ''"},
+	{"containers", "tag_var", "TEXT NOT NULL DEFAULT ''"},
+	{"containers", "tag_key", "TEXT NOT NULL DEFAULT ''"}, // services with one key move together
+	{"containers", "tag_note", "TEXT NOT NULL DEFAULT ''"},
 }
 
 // addColumn adds a column to a table unless it is already there.

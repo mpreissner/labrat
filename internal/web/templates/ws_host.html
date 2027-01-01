@@ -142,7 +142,7 @@
 
 {{else if eq .Tab "containers"}}
 {{$cs := .D.CSum}}
-{{if and $h.InScope (or $cs.Eligible $cs.Skipped $cs.Removable)}}
+{{if and $h.InScope (or $cs.Eligible $cs.Skipped $cs.Removable $cs.Patchable)}}
 <section class="card">
   <h2>Container updates</h2>
   {{if $cs.Eligible}}
@@ -154,6 +154,18 @@
     <label class="check"><input type="checkbox" name="no_snapshot" value="1"> skip the snapshot</label>
     <label class="check"><input type="checkbox" name="ack_no_snapshot" value="1"> I accept that skipping the snapshot leaves only the image rollback</label>
     <button class="danger" {{if .Busy}}disabled{{end}}>Update {{$cs.Eligible}} eligible container{{if ne $cs.Eligible 1}}s{{end}}</button>
+  </form>
+  {{end}}
+  {{if $cs.Patchable}}
+  <form method="post" action="/hosts/{{$h.ID}}/containers-bump" class="stack" hx-confirm="{{if .Reviewing}}{{template "reviewwarn" .}} {{end}}Move {{$cs.Patchable}} container{{if ne $cs.Patchable 1}}s{{end}} on {{$h.Name}} to their newest patch tag?">
+    {{if .Reviewing}}<input type="hidden" name="cancel_review" value="1">{{end}}
+    <input type="hidden" name="scan_id" value="{{$h.LastScanID}}">
+    <input type="hidden" name="all_eligible" value="1">
+    <input type="hidden" name="bump" value="patch">
+    <p>{{$cs.Patchable}} container{{if ne $cs.Patchable 1}}s have{{else}} has{{end}} a newer patch tag. labrat takes a snapshot, changes each tag in its compose file or <code>.env</code> (keeping a backup), pulls and recreates. Next releases are bumped one at a time from the container's page; major releases are left to you.</p>
+    <label class="check"><input type="checkbox" name="no_snapshot" value="1"> skip the snapshot</label>
+    <label class="check"><input type="checkbox" name="ack_no_snapshot" value="1"> I accept that skipping the snapshot leaves only the file rollback</label>
+    <button class="danger" {{if .Busy}}disabled{{end}}>Bump {{$cs.Patchable}} to the newest patch</button>
   </form>
   {{end}}
   {{with $cs.Skipped}}<p class="muted small">Left out of the bulk update: {{join . "; "}}. Update {{if eq (len .) 1}}it{{else}}them{{end}} from the container's page.</p>{{end}}
@@ -178,7 +190,7 @@
   <td data-l="Image" class="wrap small">{{.ImageRef}}{{with .ImageOS}}<div class="muted">{{.}}</div>{{end}}</td>
   <td data-l="State">{{if eq .State "running"}}<span class="badge st-ok">running</span>{{else}}<span class="badge">{{.State}}</span>{{end}}</td>
   <td data-l="Image update">{{if eq .UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq .UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{.UpdateStatus}}</span>{{end}}{{with .UpdateDetail}}<div class="muted small wrap">{{.}}</div>{{end}}</td>
-  <td data-l="Update" class="wrap small">{{template "cclass" .}}{{if .Elig.OK}} <span class="badge st-ok">eligible</span>{{with .Bulk}}<div class="muted">{{.}}</div>{{end}}{{else if .Elig.Manual}} <span class="badge">manual</span><div class="muted">{{.Elig.Reason}}</div>{{else if eq .UpdateClass "custom"}}{{range .Warnings}}<div class="warnline">{{.}}</div>{{end}}{{end}}{{if .Excluded}} <span class="badge">excluded</span>{{end}}</td>
+  <td data-l="Update" class="wrap small">{{template "cclass" .}}{{if .Elig.OK}} <span class="badge st-ok">eligible</span>{{with .Bulk}}<div class="muted">{{.}}</div>{{end}}{{else if .Elig.Manual}} <span class="badge">manual</span><div class="muted">{{.Elig.Reason}}</div>{{else if eq .UpdateClass "custom"}}{{range .Warnings}}<div class="warnline">{{.}}</div>{{end}}{{end}}{{if .Excluded}} <span class="badge">excluded</span>{{end}}{{if .HasTags}}<div class="muted">newer tags:{{with .TagPatch}} patch {{.}}{{end}}{{with .TagNext}} · next {{.}}{{end}}{{with .TagMajor}} · major {{.}}{{end}}</div>{{end}}</td>
   <td data-l="CVEs">{{if .Scanned}}{{if .VulnTotal}}{{with index .Counts "critical"}}<span class="badge sev-critical">{{.}} critical</span> {{end}}{{with index .Counts "high"}}<span class="badge sev-high">{{.}} high</span> {{end}}{{with index .Counts "medium"}}<span class="badge sev-medium">{{.}} medium</span> {{end}}{{with index .Counts "low"}}<span class="badge sev-low">{{.}} low</span> {{end}}{{if .KEV}}<span class="badge sev-critical">{{.KEV}} KEV</span>{{end}}<div class="muted small">{{.Fixable}} of {{.VulnTotal}} fixed upstream{{if .MaxCVSS}}; max CVSS {{f1 .MaxCVSS}}{{end}}</div>{{else}}<span class="badge st-ok">none known</span>{{end}}{{else if .ScanError}}<span class="badge st-failed">not scanned</span><div class="muted small wrap">{{.ScanError}}</div>{{else}}<span class="muted">pending</span>{{end}}{{with .SBOMNote}}<div class="muted small">{{.}}</div>{{end}}</td>
 </tr>{{end}}
 </tbody>

@@ -85,6 +85,7 @@ func run() error {
 	runner.LLMKeyEnv = cfg.LLMAPIKey
 	runner.Trivy = &containers.Matcher{Bin: cfg.TrivyBin, CacheDir: cfg.TrivyCacheDir()}
 	runner.Registry = containers.NewChecker()
+	runner.Registry.TagCache = st
 	runner.ScanInterval = cfg.ScanInterval
 	runner.RefreshAllExposure(ctx)
 	runner.Start(ctx, cfg.Workers)

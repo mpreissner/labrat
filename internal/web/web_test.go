@@ -641,3 +641,56 @@ func TestContainerRollbackButton(t *testing.T) {
 		t.Errorf("summary %q", s)
 	}
 }
+
+func TestContainerBumpUI(t *testing.T) {
+	ts, st, c := newTestServer(t)
+	ctx := context.Background()
+	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
+	h, err := st.Host(ctx, "qemu/101")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pg := "sha256:" + strings.Repeat("b", 64)
+	if err := st.PutImages(ctx, []store.ContainerImage{{ID: pg, RepoTags: []string{"postgres:16.4"}, Source: "https://github.com/docker-library/postgres"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutContainers(ctx, h.LastScanID, []store.Container{
+		{ID: "c3", Name: "db", ImageRef: "postgres:16.4", ImageID: pg, State: "running", Project: "edge", Service: "db",
+			UpdateStatus: "current", UpdateClass: "off-the-shelf", ComposeDir: "/srv/edge", ComposeFiles: []string{"/srv/edge/compose.yaml"},
+			TagPatch: "16.6", TagNext: "17.2", TagMajor: "", TagSource: "literal", TagFile: "/srv/edge/compose.yaml", TagKey: "/srv/edge/compose.yaml:9"},
+		{ID: "c4", Name: "cache", ImageRef: "caddy:2.8.1", State: "running", Project: "edge", Service: "cache",
+			UpdateStatus: "current", UpdateClass: "off-the-shelf", ComposeDir: "/srv/edge", ComposeFiles: []string{"/srv/edge/compose.yaml"},
+			TagPatch: "2.8.4", TagSource: "manual", TagNote: "the tag is set outside files labrat can edit"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, body := get(t, c, ts.URL+"/hosts/qemu/101?tab=containers")
+	for _, want := range []string{`action="/hosts/qemu/101/containers-bump"`, "Bump 1 to the newest patch", "newer tags: patch 16.6 · next 17.2"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("containers tab lacks %q", want)
+		}
+	}
+
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101/containers/c3")
+	for _, want := range []string{
+		"Newer version", "Bump to 16.6", "Bump to 17.2", `name="bump" value="next"`,
+		`name="read_notes" value="1" required`, "https://github.com/docker-library/postgres/releases",
+		"changes the tag on the image line",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("container page lacks %q", want)
+		}
+	}
+	// The next form never offers to skip the snapshot.
+	next := body[strings.Index(body, `value="next"`):]
+	next = next[:strings.Index(next, "</form>")]
+	if strings.Contains(next, "no_snapshot") {
+		t.Error("next-release form offers to skip the snapshot")
+	}
+
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101/containers/c4")
+	if !strings.Contains(body, "manual</span>") || strings.Contains(body, "Bump to 2.8.4") {
+		t.Error("manual tag source: want the manual reason, not a bump form")
+	}
+}

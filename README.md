@@ -159,7 +159,23 @@ token and the password.
   4. Rescans. If services that were healthy before have failed, the job ends **degraded** with a
      rollback hint.
 
-  You can skip the snapshot only by ticking a second acknowledgement box.
+  You can skip the snapshot only by ticking a second acknowledgement box. The host page can apply
+  **All**, **Security** or **Feature** updates (Alpine: All only).
+- **Patch sets.** The dashboard's **Security**, **Feature** and **All** buttons open a preview of the
+  packages each host would install, grouped by Proxmox node. Untick hosts, pick a reboot policy (it
+  defaults to *if required* here), and labrat queues one apply job per host.
+  - *Security*: updates from a security pocket or advisory, with a vendor severity, or fixing a known
+    CVE.
+  - *Feature*: every other upgrade or new dependency. Package removals happen only with *All*.
+  - Only package names are passed, so the package manager still pulls in the dependencies it needs.
+  - If a host was rescanned after you opened the preview, its apply is skipped as *scan changed*,
+    because the list you reviewed may be out of date.
+  - Hosts that are busy, unscanned, failed their last scan or are Proxmox nodes are listed as not
+    eligible. A running LLM review is cancelled.
+- **Per-node limit.** Applies and rollbacks on guests of the same Proxmox node run at most
+  **Settings → Patching → Guests patched at once per node** at a time (default **1**). This holds for
+  every apply, single-host ones included. Extra jobs wait in the queue without holding a worker, so
+  scans keep running. A node apply waits until its guests are done, and blocks them while it runs.
 - **Rollback** reverts to the newest labrat snapshot (or one you pick) and rescans.
 - **Proxmox nodes** cannot be snapshotted, so labrat never reboots them. Patching a node requires
   typing its name. Migrate or stop guests yourself before kernel or QEMU updates.
@@ -273,6 +289,21 @@ curl -H "Authorization: Bearer $TOKEN" http://labrat:8080/api/v1/jobs/42
 
 Actions return `202 {"job_id": N}`. A host that already has a queued or running job returns `409`.
 An apply that skips the snapshot needs both `"no_snapshot": true` and `"ack_no_snapshot": true`.
+A host apply also takes `"set": "security"|"feature"|"all"` and, optionally, `"scan_id"`. If the host
+was rescanned since that scan, the apply is refused with `409`.
+
+Patch sets across hosts:
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" http://labrat:8080/api/v1/patch/security
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  -d '{"hosts":["qemu/101","lxc/200"],"scans":{"qemu/101":812},"reboot":"if-required"}' \
+  http://labrat:8080/api/v1/patch/security
+```
+
+The GET returns the plan: hosts by node with their packages, and the hosts that are not eligible.
+The POST returns `202 {"queued":[{"host":…,"job_id":…}],"skipped":[{"id":…,"reason":…}]}`.
+`scans` is optional: pass the plan's `scan_id` per host to skip hosts rescanned since.
 
 ## Security notes
 

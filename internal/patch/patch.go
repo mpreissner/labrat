@@ -51,6 +51,32 @@ type Options struct {
 	// CancelReview confirms that a scan, apply or rollback may cancel the
 	// host's running LLM review. A review still queued is always cancelled.
 	CancelReview bool `json:"cancel_review,omitempty"`
+	// Set is the patch set an apply installs: all (the default), security
+	// or feature. Packages is the set's update names, frozen at enqueue from
+	// ScanID, the host's latest scan, so the job installs what was shown.
+	Set      string   `json:"set,omitempty"`
+	Packages []string `json:"packages,omitempty"`
+	ScanID   int64    `json:"scan_id,omitempty"`
+}
+
+// Summary describes an apply's patch set for job lists: "security, 12
+// packages". It is empty for a full upgrade.
+func (o Options) Summary() string {
+	if o.Set == "" || o.Set == store.SetAll {
+		return ""
+	}
+	n := len(o.Packages)
+	if n == 1 {
+		return o.Set + ", 1 package"
+	}
+	return fmt.Sprintf("%s, %d packages", o.Set, n)
+}
+
+// ParseOptions decodes a job's stored options; bad JSON gives zero options.
+func ParseOptions(raw string) Options {
+	var o Options
+	_ = json.Unmarshal([]byte(raw), &o)
+	return o
 }
 
 // SnapshotPrefix marks snapshots labrat created (and may prune).
@@ -76,9 +102,15 @@ type Runner struct {
 	reviews chan int64 // LLM reviews: one worker, so a local model gets one request at a time
 	mu      sync.Mutex
 	cancels map[int64]context.CancelFunc // running review jobs, guarded by mu
+	slots   nodeSlots                    // per-node apply limits, guarded by mu
 	wg      sync.WaitGroup
 	ctx     context.Context
 	started bool
+	workers int
+
+	// ScanInterval is the scheduled rescan period; the patch modal warns
+	// about scans older than it. Zero disables the warning.
+	ScanInterval time.Duration
 }
 
 // New creates a runner; call Start to launch workers.
@@ -92,7 +124,7 @@ func New(st *store.Store, client *pve.Client, rr *remote.Runner, vc *vuln.Client
 // handles one request at a time, is not sent several at once.
 func (r *Runner) Start(ctx context.Context, n int) {
 	r.mu.Lock()
-	r.ctx, r.started = ctx, true
+	r.ctx, r.started, r.workers = ctx, true, n
 	r.mu.Unlock()
 	work := func(q chan int64) {
 		defer r.wg.Done()
@@ -115,12 +147,23 @@ func (r *Runner) Start(ctx context.Context, n int) {
 // Wait blocks until all workers have exited.
 func (r *Runner) Wait() { r.wg.Wait() }
 
+// Workers returns the number of job workers Start launched.
+func (r *Runner) Workers() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.workers
+}
+
 // ErrBusy means the host already has a queued or running job.
 var ErrBusy = errors.New("host already has an active job")
 
 // ErrReviewRunning means the host's LLM review is running and the request did
 // not confirm cancelling it (Options.CancelReview).
 var ErrReviewRunning = fmt.Errorf("%w: an LLM review is running; confirm cancelling it", ErrBusy)
+
+// ErrScanChanged means a partial apply named a scan that is no longer the
+// host's latest, so its package list may be out of date.
+var ErrScanChanged = errors.New("the host was rescanned; review the new package list")
 
 // Enqueue validates and queues a job for a host.
 func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options) (int64, error) {
@@ -130,22 +173,17 @@ func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options)
 	if err != nil {
 		return 0, err
 	}
-	if a, busy := r.Store.ActiveJob(ctx, hostID); busy {
-		// A review gives way to any other job: the host's next scan queues
-		// a fresh one. A queued review is cancelled silently; a running one
-		// only when the request confirms it.
-		if a.Kind != KindReview || kind == KindReview {
+	// A review gives way to any other job: the host's next scan queues a
+	// fresh one. A queued review is cancelled silently; a running one only
+	// when the request confirms it. It is cancelled after validation, so a
+	// rejected request leaves it running.
+	active, busy := r.Store.ActiveJob(ctx, hostID)
+	if busy {
+		if active.Kind != KindReview || kind == KindReview {
 			return 0, ErrBusy
 		}
-		if a.Status == "running" && !opts.CancelReview {
+		if active.Status == "running" && !opts.CancelReview {
 			return 0, ErrReviewRunning
-		}
-		_ = r.Store.FinishJob(ctx, a.ID, "failed", "cancelled: superseded by a "+kind+" job")
-		if cancel := r.cancels[a.ID]; cancel != nil {
-			cancel()
-		}
-		if _, busy := r.Store.ActiveJob(ctx, hostID); busy {
-			return 0, ErrBusy
 		}
 	}
 	switch kind {
@@ -166,6 +204,9 @@ func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options)
 		default:
 			return 0, fmt.Errorf("invalid reboot policy %q", opts.Reboot)
 		}
+		if err := r.freezeSet(ctx, h, &opts); err != nil {
+			return 0, err
+		}
 	case KindRollback:
 		if h.Kind == "node" {
 			return 0, errors.New("proxmox nodes cannot be rolled back")
@@ -175,6 +216,15 @@ func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options)
 	}
 	if kind != KindReview && !h.Present {
 		return 0, errors.New("host is no longer in the Proxmox inventory")
+	}
+	if busy {
+		_ = r.Store.FinishJob(ctx, active.ID, "failed", "cancelled: superseded by a "+kind+" job")
+		if cancel := r.cancels[active.ID]; cancel != nil {
+			cancel()
+		}
+		if _, still := r.Store.ActiveJob(ctx, hostID); still {
+			return 0, ErrBusy
+		}
 	}
 	id, err := r.Store.CreateJob(ctx, hostID, kind, opts)
 	if err != nil {
@@ -191,6 +241,48 @@ func (r *Runner) Enqueue(ctx context.Context, hostID, kind string, opts Options)
 		return 0, errors.New("job queue is full")
 	}
 	return id, nil
+}
+
+// freezeSet checks an apply's patch set and records the package names it
+// will install, taken from the host's latest scan.
+func (r *Runner) freezeSet(ctx context.Context, h *store.Host, opts *Options) error {
+	if opts.Set == "" {
+		opts.Set = store.SetAll
+	}
+	if !store.ValidSet(opts.Set) {
+		return fmt.Errorf("unknown patch set %q", opts.Set)
+	}
+	if opts.Set == store.SetAll {
+		opts.Packages, opts.ScanID = nil, 0
+		return nil
+	}
+	if h.Platform == "alpine" {
+		return errors.New("alpine hosts can only apply all updates")
+	}
+	if h.LastScanID == 0 {
+		return errors.New("host has not been scanned")
+	}
+	if opts.ScanID != 0 && opts.ScanID != h.LastScanID {
+		return ErrScanChanged
+	}
+	opts.ScanID = h.LastScanID
+	ups, err := r.Store.PatchSet(ctx, h.LastScanID, opts.Set)
+	if err != nil {
+		return err
+	}
+	opts.Packages = nil
+	for _, u := range ups {
+		opts.Packages = append(opts.Packages, u.Name)
+	}
+	if len(opts.Packages) == 0 {
+		return fmt.Errorf("no pending %s updates", opts.Set)
+	}
+	if _, err := collect.PackageArgs(false, opts.Packages); err != nil {
+		if _, werr := collect.PackageArgs(true, opts.Packages); werr != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *Runner) logf(ctx context.Context, jobID int64, format string, args ...any) {
@@ -234,6 +326,16 @@ func (r *Runner) run(ctx context.Context, id int64) {
 			r.mu.Unlock()
 			cancel()
 		}()
+	}
+	if j.Kind == KindApply || j.Kind == KindRollback {
+		h, err := r.Store.Host(ctx, j.HostID)
+		if err == nil {
+			isNode := h.Kind == "node"
+			if !r.acquire(ctx, j, h.Node, isNode) {
+				return // waits for a slot on its node; release requeues it
+			}
+			defer r.release(ctx, h.Node, isNode)
+		}
 	}
 	if ok, err := r.Store.ClaimJob(ctx, id); err != nil || !ok {
 		return // cancelled while it waited
@@ -506,6 +608,26 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 	if len(base.FailedServices) > 0 {
 		r.logf(ctx, j.ID, "preflight: already failed before patching: %s", strings.Join(base.FailedServices, ", "))
 	}
+	var packages []string
+	if opts.Set != "" && opts.Set != store.SetAll {
+		if base.Family == "apk" {
+			return errors.New("alpine hosts can only apply all updates")
+		}
+		var gone []string
+		packages, gone = stillPending(opts.Packages, base.Updates)
+		r.logf(ctx, j.ID, "patch set %s: %d of %d packages still pending", opts.Set, len(packages), len(opts.Packages))
+		if len(gone) > 0 {
+			r.logf(ctx, j.ID, "already up to date: %s", strings.Join(gone, ", "))
+		}
+		if len(packages) == 0 {
+			r.logf(ctx, j.ID, "nothing left to install")
+			return nil
+		}
+	}
+	script, err := collect.ApplyScript(t.Windows, packages)
+	if err != nil {
+		return err
+	}
 
 	// Snapshot.
 	switch {
@@ -529,9 +651,9 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 	// Apply.
 	r.logf(ctx, j.ID, "applying updates")
 	actx, cancel := context.WithTimeout(ctx, 2*time.Hour)
-	res, err := r.Remote.Run(actx, t, collect.ApplyScript(t.Windows))
+	res, err := r.Remote.Run(actx, t, script)
 	if errors.Is(err, pve.ErrExecLost) {
-		res, err = r.recoverApply(actx, j.ID, t)
+		res, err = r.recoverApply(actx, j.ID, t, script)
 	}
 	cancel()
 	if err != nil {
@@ -574,6 +696,23 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 	}
 	r.logf(ctx, j.ID, "health check passed; %d updates still pending", len(post.Updates))
 	return nil
+}
+
+// stillPending splits a frozen package list into the names the fresh
+// baseline still shows as pending and those already up to date.
+func stillPending(names []string, pending []collect.Update) (keep, gone []string) {
+	now := map[string]bool{}
+	for _, u := range pending {
+		now[u.Name] = true
+	}
+	for _, n := range names {
+		if now[n] {
+			keep = append(keep, n)
+		} else {
+			gone = append(gone, n)
+		}
+	}
+	return keep, gone
 }
 
 // How long settle waits for services to start, and how often it checks.
@@ -639,7 +778,7 @@ func newlyFailed(before, now []string) []string {
 // may still be running or may have finished, but its outcome is lost. Wait
 // for the package manager to exit, then run the upgrade again: it finishes
 // whatever is left (or does nothing) and reports a real exit status.
-func (r *Runner) recoverApply(ctx context.Context, jobID int64, t remote.Target) (*remote.Result, error) {
+func (r *Runner) recoverApply(ctx context.Context, jobID int64, t remote.Target, script string) (*remote.Result, error) {
 	r.logf(ctx, jobID, "the guest agent restarted during the upgrade (it probably upgraded itself); its output is lost")
 	if t.Windows {
 		return nil, errors.New("guest agent restarted during the upgrade; check the host and rescan")
@@ -653,7 +792,7 @@ func (r *Runner) recoverApply(ctx context.Context, jobID int64, t remote.Target)
 		return nil, fmt.Errorf("package manager still running after the guest agent restarted: %s", strings.TrimSpace(res.Stderr))
 	}
 	r.logf(ctx, jobID, "re-running the upgrade to finish and verify it")
-	return r.runWhenAgentUp(ctx, t, collect.ApplyScript(false))
+	return r.runWhenAgentUp(ctx, t, script)
 }
 
 // runWhenAgentUp runs a script, retrying for a few minutes while the guest

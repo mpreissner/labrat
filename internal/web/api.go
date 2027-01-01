@@ -18,7 +18,7 @@ func apiError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		code = http.StatusNotFound
-	case errors.Is(err, patch.ErrBusy):
+	case errors.Is(err, patch.ErrBusy), errors.Is(err, patch.ErrScanChanged):
 		code = http.StatusConflict
 	}
 	writeJSON(w, code, map[string]string{"error": err.Error()})

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -594,6 +595,64 @@ func (s *Store) Updates(ctx context.Context, scanID int64) ([]Update, error) {
 		}
 	}
 	return out, nil
+}
+
+// Patch sets: which pending updates an apply installs.
+const (
+	SetAll      = "all"
+	SetSecurity = "security"
+	SetFeature  = "feature"
+)
+
+// ValidSet reports whether set names a patch set.
+func ValidSet(set string) bool {
+	return set == SetAll || set == SetSecurity || set == SetFeature
+}
+
+// IsSecurity reports whether the update fixes a known vulnerability: the
+// collector marked it security (apt -security pocket, dnf security advisory,
+// Windows security category), the vendor gave it a severity, or the
+// vulnerability match found a CVE it fixes. Fixed must be filled, as Updates
+// does.
+func (u Update) IsSecurity() bool {
+	return strings.Contains(strings.ToLower(u.Category), "security") || u.Severity != "" || len(u.Fixed) > 0
+}
+
+// InSet reports whether the update belongs to a patch set. Removals are
+// only part of All, as a full upgrade may remove packages.
+func (u Update) InSet(set string) bool {
+	switch set {
+	case SetAll:
+		return true
+	case SetSecurity:
+		return u.Action != "remove" && u.IsSecurity()
+	case SetFeature:
+		return u.Action != "remove" && !u.IsSecurity()
+	}
+	return false
+}
+
+// FilterSet returns the updates in a patch set, in their original order.
+func FilterSet(updates []Update, set string) []Update {
+	var out []Update
+	for _, u := range updates {
+		if u.InSet(set) {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// PatchSet returns the updates of a scan that belong to a patch set.
+func (s *Store) PatchSet(ctx context.Context, scanID int64, set string) ([]Update, error) {
+	if !ValidSet(set) {
+		return nil, fmt.Errorf("unknown patch set %q", set)
+	}
+	all, err := s.Updates(ctx, scanID)
+	if err != nil {
+		return nil, err
+	}
+	return FilterSet(all, set), nil
 }
 
 func (s *Store) updateVulns(ctx context.Context, scanID int64) (map[string][]UpdateVuln, error) {

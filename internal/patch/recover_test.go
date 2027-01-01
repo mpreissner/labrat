@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mpreissner/labrat/internal/collect"
 	"github.com/mpreissner/labrat/internal/pve"
 	"github.com/mpreissner/labrat/internal/remote"
 	"github.com/mpreissner/labrat/internal/store"
@@ -68,7 +69,11 @@ func TestRecoverApply(t *testing.T) {
 	}
 	r := New(st, pc, rr, nil)
 
-	res, err := r.recoverApply(context.Background(), 1, remote.Target{Kind: "qemu", Node: "pve1", VMID: 243})
+	script, err := collect.ApplyScript(false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.recoverApply(context.Background(), 1, remote.Target{Kind: "qemu", Node: "pve1", VMID: 243}, script)
 	if err != nil || res.Exit != 0 || !strings.Contains(res.Stdout, "apply finished") {
 		t.Fatalf("recoverApply = %+v, %v", res, err)
 	}

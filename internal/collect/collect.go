@@ -38,9 +38,16 @@ var failedPS1 string
 // as failed.
 const failedMarker = "#@@FAILED@@\n"
 
+// packagesMarker in an apply script is replaced by the package list of a
+// partial apply (empty for a full upgrade).
+const packagesMarker = "#@@PACKAGES@@\n"
+
 func init() {
 	if !strings.Contains(scanSH, failedMarker) || !strings.Contains(scanPS1, failedMarker) {
 		panic("collect: scan script lacks the failed-services marker")
+	}
+	if !strings.Contains(applySH, packagesMarker) || !strings.Contains(applyPS1, packagesMarker) {
+		panic("collect: apply script lacks the packages marker")
 	}
 	scanSH = strings.Replace(scanSH, failedMarker, failedSH, 1)
 	scanPS1 = strings.Replace(scanPS1, failedMarker, failedPS1, 1)
@@ -58,12 +65,66 @@ func ScanScript(windows, refresh bool) string {
 	return "LABRAT_REFRESH=" + r + "\n" + scanSH
 }
 
-// ApplyScript returns the upgrade script.
-func ApplyScript(windows bool) string {
-	if windows {
-		return applyPS1
+var (
+	linuxPackageRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+._:~-]*$`)
+	windowsKBRe    = regexp.MustCompile(`^KB[0-9]+$`)
+	windowsGUIDRe  = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
+)
+
+// PackageArgs checks package names from a scan and returns the arguments an
+// apply script gets, in order and without duplicates. A Windows update is
+// named by its KB articles, comma-separated, or by its update ID when it has
+// none; each KB becomes its own argument. Any name that could be read as
+// anything but a package name is an error, as the names are spliced into a
+// script.
+func PackageArgs(windows bool, names []string) ([]string, error) {
+	seen := map[string]bool{}
+	var out []string
+	add := func(a string) {
+		if !seen[a] {
+			seen[a] = true
+			out = append(out, a)
+		}
 	}
-	return applySH
+	for _, n := range names {
+		if !windows {
+			if !linuxPackageRe.MatchString(n) {
+				return nil, fmt.Errorf("invalid package name %q", n)
+			}
+			add(n)
+			continue
+		}
+		if windowsGUIDRe.MatchString(n) {
+			add(strings.ToLower(n))
+			continue
+		}
+		for _, kb := range strings.Split(n, ",") {
+			if !windowsKBRe.MatchString(kb) {
+				return nil, fmt.Errorf("invalid update name %q", n)
+			}
+			add(kb)
+		}
+	}
+	return out, nil
+}
+
+// ApplyScript returns the upgrade script. With no packages it upgrades
+// everything; otherwise it upgrades only the named packages (Windows: the
+// named KBs or update IDs), which the package manager completes with their
+// dependencies.
+func ApplyScript(windows bool, packages []string) (string, error) {
+	args, err := PackageArgs(windows, packages)
+	if err != nil {
+		return "", err
+	}
+	if windows {
+		quoted := make([]string, len(args))
+		for i, a := range args {
+			quoted[i] = "'" + a + "'"
+		}
+		return strings.Replace(applyPS1, packagesMarker, "$labratPackages = @("+strings.Join(quoted, ",")+")\n", 1), nil
+	}
+	return strings.Replace(applySH, packagesMarker, "LABRAT_PACKAGES='"+strings.Join(args, " ")+"'\n", 1), nil
 }
 
 // WaitScript waits up to ten minutes for a running package manager to exit,

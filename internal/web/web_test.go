@@ -3,11 +3,13 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -316,10 +318,11 @@ func TestRunningReviewDoesNotGate(t *testing.T) {
 
 	_, body := get(t, c, ts.URL+"/hosts/qemu/101")
 	for _, want := range []string{
-		`data-confirm="The LLM review of web01 is running and will be cancelled. Apply all pending updates to web01?"`,
+		`data-confirm="The LLM review of web01 is running and will be cancelled. Apply the selected updates to web01?"`,
 		`data-confirm="The LLM review of web01 is running and will be cancelled. Scan web01 anyway?"`,
 		`<input type="hidden" name="cancel_review" value="1">`,
-		`<button class="danger" >Apply 1 updates</button>`,
+		`<button class="danger" >Apply updates</button>`,
+		`<option value="security" >Security (1)</option>`,
 		`<button disabled>LLM review</button>`,
 		"Scanning, applying or rolling back now cancels it.",
 	} {
@@ -342,5 +345,122 @@ func TestRunningReviewDoesNotGate(t *testing.T) {
 	}
 	if j, _ := st.Job(ctx, rid); j.Status != "failed" || !strings.Contains(j.Error, "cancelled") {
 		t.Errorf("review = %s %q, want failed/cancelled", j.Status, j.Error)
+	}
+}
+
+func TestPatchSets(t *testing.T) {
+	ts, st, c := newTestServer(t)
+	ctx := context.Background()
+	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
+	h, _ := st.Host(ctx, "qemu/101")
+	scan := strconv.FormatInt(h.LastScanID, 10)
+
+	_, body := get(t, c, ts.URL+"/patch/security")
+	for _, want := range []string{
+		`<input type="checkbox" name="host" value="qemu/101" checked>`,
+		`<input type="hidden" name="scan_qemu/101" value="` + scan + `">`,
+		"1 CVE fixes", "Queue 1 job</button>", "Proxmox node: apply from its host page",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("security plan lacks %q", want)
+		}
+	}
+	if strings.Contains(body, "appliance") {
+		t.Error("ignored host in the plan")
+	}
+	if _, body = get(t, c, ts.URL+"/patch/feature"); !strings.Contains(body, "No host has pending feature updates (1 up to date)") {
+		t.Error("feature plan not empty")
+	}
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/patch/all", nil)
+	req.Header.Set("HX-Request", "true")
+	if resp, err := c.Do(req); err != nil {
+		t.Fatal(err)
+	} else {
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if !strings.Contains(string(b), "data-close-dialog") || strings.Contains(string(b), "<html") {
+			t.Error("htmx request did not get the modal fragment")
+		}
+	}
+	if _, body = get(t, c, ts.URL+"/"); !strings.Contains(body, `hx-get="/patch/security"`) || !strings.Contains(body, `<dialog id="patchdialog"`) {
+		t.Error("dashboard lacks the patch buttons")
+	}
+	if r := post(t, c, ts, "/settings/patching", url.Values{"patch_per_node": {"99"}, "snapshot_keep": {"3"}}, ts.URL); !strings.Contains(r.Header.Get("Location"), "err=") {
+		t.Error("per-node limit 99 accepted")
+	}
+	post(t, c, ts, "/settings/patching", url.Values{"patch_per_node": {"2"}, "snapshot_keep": {"3"}}, ts.URL)
+	if _, body = get(t, c, ts.URL+"/settings"); !strings.Contains(body, `name="patch_per_node" min="1" max="16" value="2"`) {
+		t.Error("per-node limit not saved")
+	}
+	if code, _ := get(t, c, ts.URL+"/patch/bogus"); code != http.StatusNotFound {
+		t.Errorf("unknown set = %d, want 404", code)
+	}
+
+	// A running review is flagged, and left alone while the apply is refused.
+	rid, _ := st.CreateJob(ctx, "qemu/101", patch.KindReview, patch.Options{})
+	_ = st.StartJob(ctx, rid)
+	if _, body = get(t, c, ts.URL+"/patch/security"); !strings.Contains(body, fmt.Sprintf("LLM review #%d will be cancelled", rid)) {
+		t.Error("running review not flagged")
+	}
+	submit := func(scanID string, extra url.Values) string {
+		form := url.Values{"host": {"qemu/101", "node/pve1"}, "scan_qemu/101": {scanID}, "reboot": {"if-required"}}
+		for k, v := range extra {
+			form[k] = v
+		}
+		loc, _ := url.QueryUnescape(post(t, c, ts, "/patch/security", form, ts.URL).Header.Get("Location"))
+		return loc
+	}
+	if loc := submit("999999", nil); !strings.Contains(loc, "err=") || !strings.Contains(loc, "scan changed: web01") {
+		t.Fatalf("stale scan redirected to %q", loc)
+	}
+	if j, _ := st.Job(ctx, rid); j.Status != "running" {
+		t.Fatalf("review %s after a refused apply", j.Status)
+	}
+	if loc := submit(scan, url.Values{"no_snapshot": {"1"}}); !strings.Contains(loc, "err=") {
+		t.Fatalf("unacknowledged no-snapshot redirected to %q", loc)
+	}
+
+	loc := submit(scan, nil)
+	if !strings.HasPrefix(loc, "/jobs?msg=") || !strings.Contains(loc, "Queued 1 job; 1 skipped") || !strings.Contains(loc, "pve1") {
+		t.Fatalf("submit redirected to %q", loc)
+	}
+	if j, _ := st.Job(ctx, rid); j.Status != "failed" || !strings.Contains(j.Error, "superseded") {
+		t.Fatalf("review %s %q, want superseded", j.Status, j.Error)
+	}
+	active, ok := st.ActiveJob(ctx, "qemu/101")
+	if !ok || active.Kind != patch.KindApply {
+		t.Fatal("no apply queued")
+	}
+	o := patch.ParseOptions(active.Options)
+	if o.Set != "security" || o.Reboot != "if-required" || strings.Join(o.Packages, ",") != "openssl" {
+		t.Fatalf("queued options %+v", o)
+	}
+
+	// The API: the plan, then a busy host is skipped, not queued twice.
+	tok := "lr_" + RandomToken(16)
+	_ = st.SetSetting(ctx, "api_token_hash", hashToken(tok))
+	api := func(method, path, body string) (int, map[string]any) {
+		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	code, plan := api(http.MethodGet, "/api/v1/patch/security", "")
+	if code != 200 || plan["set"] != "security" {
+		t.Fatalf("api plan %d %v", code, plan)
+	}
+	code, res := api(http.MethodPost, "/api/v1/patch/security", `{"hosts":["qemu/101"]}`)
+	if q, _ := res["queued"].([]any); code != http.StatusAccepted || len(q) != 0 {
+		t.Fatalf("api submit %d %v", code, res)
+	}
+	if sk, _ := res["skipped"].([]any); len(sk) != 1 || !strings.Contains(fmt.Sprint(sk[0]), "busy") {
+		t.Fatalf("api skipped %v", res["skipped"])
 	}
 }

@@ -1,6 +1,6 @@
 {{define "content"}}
 <p class="crumbs"><a href="/jobs">Jobs</a> / #{{.Job.ID}}</p>
-<h1>{{.Job.Kind}} · <a href="{{hostURL .Job.HostID}}">{{or .Job.HostName .Job.HostID}}</a></h1>
+<h1>{{.Job.Kind}}{{with optsummary .Job.Options}} <span class="muted small">({{.}})</span>{{end}} · <a href="{{hostURL .Job.HostID}}">{{or .Job.HostName .Job.HostID}}</a></h1>
 {{template "joblog" .}}
 {{end}}
 

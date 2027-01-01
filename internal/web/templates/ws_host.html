@@ -57,18 +57,19 @@
 {{end}}
 {{with .HX}}{{if or .Expected .Total}}
 <section class="card exposure">
-  <h2>Security exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable · what an attacker could use today; update risk is what patching could break</span>{{with $.Trend}}{{template "trend" .Score}}{{end}}</h2>
+  <h2>Security exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable, ≈{{.Fixable}} fixable now · what an attacker could use today; update risk is what patching could break</span>{{with $.Trend}}{{template "trend" .Score}}{{end}}</h2>
   <div class="cols">
   <div>
   <table class="grid compact">
-    <thead><tr><th>Source</th><th>Findings</th><th>Fixable</th><th>Unfixed</th><th>KEV</th><th>Likely exploitable</th></tr></thead>
+    <thead><tr><th>Source</th><th>Findings</th><th>Fixable now</th><th>Awaiting a fix</th><th>No fix</th><th>KEV</th><th>Likely exploitable</th><th>Of it fixable now</th></tr></thead>
     <tbody>
-      <tr><td data-l="Source">OS packages</td><td data-l="Findings">{{.OS.Total}}</td><td data-l="Fixable">{{.OS.Fixable}}</td><td data-l="Unfixed">{{.OS.Unfixed}}</td><td data-l="KEV">{{.OS.KEV}}</td><td data-l="Likely exploitable">{{if .OS.Expected}}≈{{xp .OS.Expected}}{{else}}—{{end}}</td></tr>
-      <tr><td data-l="Source"><a href="?tab=containers">Container images</a></td><td data-l="Findings">{{.Containers.Total}}</td><td data-l="Fixable">{{.Containers.Fixable}}</td><td data-l="Unfixed">{{.Containers.Unfixed}}</td><td data-l="KEV">{{.Containers.KEV}}</td><td data-l="Likely exploitable">{{if .Containers.Expected}}≈{{xp .Containers.Expected}}{{else}}—{{end}}</td></tr>
-      <tr><td data-l="Source">Software outside the package manager</td><td data-l="Findings">{{.Software.Total}}</td><td data-l="Fixable">{{.Software.Fixable}}</td><td data-l="Unfixed">{{.Software.Unfixed}}</td><td data-l="KEV">{{.Software.KEV}}</td><td data-l="Likely exploitable">{{if .Software.Expected}}≈{{xp .Software.Expected}}{{else}}—{{end}}</td></tr>
+      <tr><td data-l="Source">OS packages</td><td data-l="Findings">{{.OS.Total}}</td><td data-l="Fixable now">{{.OS.Fixable}}</td><td data-l="Awaiting a fix">{{.OS.Awaiting}}</td><td data-l="No fix">{{.OS.Unfixed}}</td><td data-l="KEV">{{.OS.KEV}}</td><td data-l="Likely exploitable">{{if .OS.Expected}}≈{{xp .OS.Expected}}{{else}}—{{end}}</td><td data-l="Fixable now">{{if .OS.FixExp}}≈{{xp .OS.FixExp}}{{else}}—{{end}}</td></tr>
+      <tr><td data-l="Source"><a href="?tab=containers">Container images</a></td><td data-l="Findings">{{.Containers.Total}}</td><td data-l="Fixable now">{{.Containers.Fixable}}</td><td data-l="Awaiting a fix">{{.Containers.Awaiting}}</td><td data-l="No fix">{{.Containers.Unfixed}}</td><td data-l="KEV">{{.Containers.KEV}}</td><td data-l="Likely exploitable">{{if .Containers.Expected}}≈{{xp .Containers.Expected}}{{else}}—{{end}}</td><td data-l="Fixable now">{{if .Containers.FixExp}}≈{{xp .Containers.FixExp}}{{else}}—{{end}}</td></tr>
+      <tr><td data-l="Source">Software outside the package manager</td><td data-l="Findings">{{.Software.Total}}</td><td data-l="Fixable now">{{.Software.Fixable}}</td><td data-l="Awaiting a fix">{{.Software.Awaiting}}</td><td data-l="No fix">{{.Software.Unfixed}}</td><td data-l="KEV">{{.Software.KEV}}</td><td data-l="Likely exploitable">{{if .Software.Expected}}≈{{xp .Software.Expected}}{{else}}—{{end}}</td><td data-l="Fixable now">{{if .Software.FixExp}}≈{{xp .Software.FixExp}}{{else}}—{{end}}</td></tr>
     </tbody>
   </table>
   {{with .Inert}}<p class="muted small">{{.}} inert finding{{if ne . 1}}s{{end}} (kernel headers, or a kernel in a container that boots none of its own) are listed but not counted.</p>{{end}}
+  {{with .Holds}}<p class="muted small">Fixed upstream, not applicable yet: {{join . "; "}}.</p>{{end}}
   </div>
   {{with .Reasons}}<div><h3>Why</h3><ul class="reasons">{{range .}}<li>{{.}}</li>{{end}}</ul></div>{{end}}
   </div>
@@ -77,14 +78,14 @@
 {{if eq $h.Kind "node"}}
 {{with .NodeX}}
 <section class="card exposure">
-  <h2>Node exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable · the node and every guest on it: a guest that escapes lands here</span></h2>
+  <h2>Node exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable, ≈{{.Fix}} fixable now · the node and every guest on it: a guest that escapes lands here</span></h2>
   <table class="grid compact">
     <thead><tr><th>Host</th><th>Exposure</th><th>Adds to node</th><th>Top reason</th></tr></thead>
     <tbody>
-    {{with .Own}}<tr><td data-l="Host"><b>{{.Name}}</b> <span class="muted small">node</span></td><td data-l="Exposure">{{template "band" .Band}} ≈{{.Value}}</td><td data-l="Adds to node">{{if .Value.Expected}}≈{{.Value}}{{else}}—{{end}}</td><td data-l="Top reason" class="wrap small">{{if .Why}}{{.Why}}{{else}}{{with .Reasons}}{{index . 0}}{{end}}{{end}}</td></tr>{{end}}
+    {{with .Own}}<tr><td data-l="Host"><b>{{.Name}}</b> <span class="muted small">node</span></td><td data-l="Exposure">{{template "band" .Band}} ≈{{.Value}} <span class="muted small">· {{.Fix}} now</span></td><td data-l="Adds to node">{{if .Value.Expected}}≈{{.Value}}{{else}}—{{end}}</td><td data-l="Top reason" class="wrap small">{{if .Why}}{{.Why}}{{else}}{{with .Reasons}}{{index . 0}}{{end}}{{end}}</td></tr>{{end}}
     {{range .Guests}}<tr>
       <td data-l="Host"><a href="{{hostURL .ID}}">{{.Name}}</a>{{if .Privileged}} <span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}</td>
-      <td data-l="Exposure">{{template "band" .Band}} ≈{{.Value}}</td>
+      <td data-l="Exposure">{{template "band" .Band}} ≈{{.Value}} <span class="muted small">· {{.Fix}} now</span></td>
       <td data-l="Adds to node">{{if .Adds.Expected}}≈{{.Adds}}{{if .Privileged}} <span class="muted small">(×1.5 privileged)</span>{{end}}{{else}}—{{end}}</td>
       <td data-l="Top reason" class="wrap small">{{if .Why}}{{.Why}}{{else}}{{with .Reasons}}{{index . 0}}{{end}}{{end}}</td>
     </tr>{{end}}
@@ -207,7 +208,7 @@
   <td data-l="Image" class="wrap small">{{.ImageRef}}{{with .ImageOS}}<div class="muted">{{.}}</div>{{end}}</td>
   <td data-l="Runtime" class="small">{{or .Runtime "docker"}}{{with .SystemdUnit}}<div class="muted">{{.}}</div>{{end}}</td>
   <td data-l="State">{{if eq .State "running"}}<span class="badge st-ok">running</span>{{else}}<span class="badge">{{.State}}</span>{{end}}</td>
-  <td data-l="Image update">{{if eq .UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq .UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{.UpdateStatus}}</span>{{end}}{{with .UpdateDetail}}<div class="muted small wrap">{{.}}</div>{{end}}</td>
+  <td data-l="Image update">{{if eq .UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq .UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{.UpdateStatus}}</span>{{end}}{{with .Hold}} <span class="badge" title="{{.}}">awaiting a fix</span>{{end}}{{with .UpdateDetail}}<div class="muted small wrap">{{.}}</div>{{end}}</td>
   <td data-l="Update" class="wrap small">{{template "cclass" .}}{{if .Elig.OK}} <span class="badge st-ok">eligible</span>{{with .Bulk}}<div class="muted">{{.}}</div>{{end}}{{else if .Elig.Manual}} <span class="badge">manual</span><div class="muted">{{.Elig.Reason}}</div>{{else if eq .UpdateClass "custom"}}{{range .Warnings}}<div class="warnline">{{.}}</div>{{end}}{{end}}{{if .Excluded}} <span class="badge">excluded</span>{{end}}{{if .HasTags}}<div class="muted">newer tags:{{with .TagPatch}} patch {{.}}{{end}}{{with .TagNext}} · next {{.}}{{end}}{{with .TagMajor}} · major {{.}}{{end}}</div>{{end}}</td>
   <td data-l="CVEs">{{if .Scanned}}{{if .VulnTotal}}{{with index .Counts "critical"}}<span class="badge sev-critical">{{.}} critical</span> {{end}}{{with index .Counts "high"}}<span class="badge sev-high">{{.}} high</span> {{end}}{{with index .Counts "medium"}}<span class="badge sev-medium">{{.}} medium</span> {{end}}{{with index .Counts "low"}}<span class="badge sev-low">{{.}} low</span> {{end}}{{if .KEV}}<span class="badge sev-critical">{{.KEV}} KEV</span>{{end}}<div class="muted small">{{.Fixable}} of {{.VulnTotal}} fixed upstream{{if .MaxCVSS}}; max CVSS {{f1 .MaxCVSS}}{{end}}</div>{{else}}<span class="badge st-ok">none known</span>{{end}}{{else if .ScanError}}<span class="badge st-failed">not scanned</span><div class="muted small wrap">{{.ScanError}}</div>{{else}}<span class="muted">pending</span>{{end}}{{with .SBOMNote}}<div class="muted small">{{.}}</div>{{end}}</td>
 </tr>{{end}}

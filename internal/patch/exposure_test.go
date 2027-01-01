@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/mpreissner/labrat/internal/collect"
+	"github.com/mpreissner/labrat/internal/containers"
 	"github.com/mpreissner/labrat/internal/risk"
 	"github.com/mpreissner/labrat/internal/store"
 )
@@ -72,7 +73,8 @@ func TestScanExposure(t *testing.T) {
 	if math.Abs(sc.ExposureValue-0.9) > 1e-9 || sc.ExposureBand != "medium" || sc.ExposureValue != e.Expected {
 		t.Fatalf("exposure %v %s %+v", sc.ExposureValue, sc.ExposureBand, e)
 	}
-	if e.Containers.Total() != 2 || e.Containers.Fixable != 1 || len(e.EscapeProne) != 1 || !e.PrivilegedLXC {
+	// its image source is unknown, so the fix upstream cannot reach it now
+	if e.Containers.Total() != 2 || e.Containers.Fixable != 0 || e.Containers.Awaiting != 1 || len(e.Holds) != 1 || len(e.EscapeProne) != 1 || !e.PrivilegedLXC {
 		t.Errorf("exposure facts %+v", e)
 	}
 
@@ -87,5 +89,27 @@ func TestScanExposure(t *testing.T) {
 	r.RefreshAllExposure(ctx)
 	if sc, _ = st.Scan(ctx, id); math.Abs(sc.ExposureValue-0.9) > 1e-9 {
 		t.Errorf("backfill exposure %v", sc.ExposureValue)
+	}
+}
+
+func TestContainerHold(t *testing.T) {
+	off, pin := containers.ClassOffShelf, containers.ClassPinned
+	cases := []struct {
+		name string
+		c    store.Container
+		want string
+	}{
+		{"outdated tag", store.Container{UpdateClass: off, UpdateStatus: containers.StatusOutdated}, ""},
+		{"newer patch tag", store.Container{UpdateClass: off, UpdateStatus: containers.StatusCurrent, TagPatch: "1.2.4"}, ""},
+		{"current, nothing newer", store.Container{UpdateClass: off, UpdateStatus: containers.StatusCurrent}, HoldMaintainer},
+		{"custom image rebuilds", store.Container{UpdateClass: containers.ClassCustom}, ""},
+		{"pinned by digest", store.Container{UpdateClass: pin, UpdateStatus: containers.StatusOutdated}, HoldPinned},
+		{"unknown source", store.Container{UpdateClass: containers.ClassUnknown}, HoldUnknown},
+		{"opted out", store.Container{UpdateClass: off, UpdateStatus: containers.StatusOutdated, OptOut: true}, HoldDisabled},
+	}
+	for _, tc := range cases {
+		if got := ContainerHold(tc.c); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

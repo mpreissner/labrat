@@ -105,7 +105,14 @@ func ago(ts int64) string {
 // ---- dashboard ----
 
 type totals struct {
-	InScope, Updates, Fixable, KEV, High, Reboot, Unscanned, Failed int
+	InScope, Updates, Fixable, KEV, FixKEV, High, Reboot, Unscanned, Failed int
+}
+
+// addExposure counts a host's fixable-now and known-exploited findings.
+func (t *totals) addExposure(e risk.Exposure) {
+	t.Fixable += fixNow(e)
+	t.KEV += e.KEV()
+	t.FixKEV += e.Fixable().KEV
 }
 
 func sortHosts(hosts []*store.Host) {
@@ -148,8 +155,7 @@ func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		t.Updates += h.Scan.UpdateCount
-		t.Fixable += h.Scan.VulnFixable
-		t.KEV += h.Scan.VulnKEV
+		t.addExposure(risk.ParseExposure(h.Scan.Exposure))
 		if h.Scan.RiskBand == "high" || h.Scan.RiskBand == "critical" {
 			t.High++
 		}
@@ -449,7 +455,7 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			roll.Updates += g.Scan.UpdateCount
-			roll.KEV += g.Scan.VulnKEV
+			roll.addExposure(risk.ParseExposure(g.Scan.Exposure))
 			if g.Scan.RebootRequired {
 				roll.Reboot++
 			}

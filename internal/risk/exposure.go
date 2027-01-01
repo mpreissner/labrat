@@ -59,7 +59,11 @@ type Finding struct {
 	CVSS    float64
 	EPSS    float64
 	KEV     bool
-	Fixable bool // a fix is available (a pending update, a newer package)
+	Fixable bool // a fixed version exists (a pending update, a newer package)
+	// Hold is why an existing fix cannot be applied here (the OS does not
+	// offer it, the image's maintainer has not republished, the digest is
+	// pinned, …). A finding is fixable now when it is Fixable with no Hold.
+	Hold string
 	// Inert is why the finding cannot be exploited where it is installed
 	// (see Inert); an inert finding adds nothing and is counted apart.
 	Inert string
@@ -106,6 +110,10 @@ func FormatExpected(x float64) string {
 	return fmt.Sprintf("%.0f", x)
 }
 
+// FixableNow reports whether an action labrat offers applies f's fix: a
+// pending update, a container update or a rebuild.
+func (f Finding) FixableNow() bool { return f.Fixable && f.Hold == "" }
+
 // LeafValue is one finding's chance of being exploited: 1 when it is in
 // KEV, otherwise its EPSS. An unfixed finding keeps its value: there being no
 // fix does not make a vulnerability less exploitable.
@@ -124,17 +132,60 @@ func Actionable(f Finding) bool {
 
 // FindingsValue sums one source's findings.
 func FindingsValue(fs []Finding) Value {
-	var v Value
+	v, _ := FindingsSplit(fs)
+	return v
+}
+
+// FindingsSplit sums one source's findings: all of them, and the ones that
+// are fixable now.
+func FindingsSplit(fs []Finding) (total, fix Value) {
 	for _, f := range fs {
 		if f.Inert != "" {
 			continue
 		}
-		v.Expected += LeafValue(f)
+		l := Value{Expected: LeafValue(f)}
 		if f.KEV {
-			v.KEV++
+			l.KEV = 1
+		}
+		total = total.Add(l)
+		if f.FixableNow() {
+			fix = fix.Add(l)
 		}
 	}
-	return v
+	return total, fix
+}
+
+// Action levels: what a card or row asks of the owner. The band says how
+// exposed something is; the action says whether anything can be done about
+// it now.
+const (
+	ActNow         = "Act now"
+	Mitigate       = "Mitigate"
+	NeedsAttention = "Needs attention"
+)
+
+// Action is the flag for an exposure, from its total and its fixable-now
+// share: level "bad", "warn" or "" and the label to show. The first match
+// wins: a known-exploited finding with a fix, a critical fixable-now value,
+// a known-exploited finding with no applicable fix (mitigate: isolate, stop
+// or replace), a high fixable-now value. Nothing applicable, nothing asked.
+func Action(total, fix Value) (level, label string) {
+	switch {
+	case fix.KEV > 0, fix.Expected >= BandHigh:
+		return "bad", ActNow
+	case total.KEV > fix.KEV:
+		return "warn", Mitigate
+	case fix.Expected >= BandMedium:
+		return "warn", NeedsAttention
+	}
+	return "", ""
+}
+
+// AwaitingUpstream reports whether an exposure of medium or more has next
+// to nothing fixable now: its fixes are waiting on someone else.
+func AwaitingUpstream(total, fix Value) bool {
+	b := total.Band()
+	return (b == "medium" || b == "high" || b == "critical") && fix.KEV == 0 && fix.Expected < BandLow
 }
 
 // ExposureBand bands an expected count: any KEV finding is critical, and
@@ -155,29 +206,38 @@ func ExposureBand(expected float64, kev int) string {
 
 // Counts tallies the findings of one source.
 type Counts struct {
-	Fixable    int     `json:"fixable"`
-	Unfixed    int     `json:"unfixed"`
+	Fixable    int     `json:"fixable"`            // fixable now
+	Awaiting   int     `json:"awaiting,omitempty"` // a fix exists, none applicable here
+	Unfixed    int     `json:"unfixed"`            // no fixed version anywhere
 	KEV        int     `json:"kev"`
 	Actionable int     `json:"actionable"`
 	Expected   float64 `json:"expected"`
-	Inert      int     `json:"inert,omitempty"` // left out of everything above
+	FixExp     float64 `json:"fix_exp,omitempty"` // the fixable-now share of Expected
+	FixKEV     int     `json:"fix_kev,omitempty"` // KEV findings fixable now
+	Inert      int     `json:"inert,omitempty"`   // left out of everything above
 }
 
 // Total is the number of findings that count: inert ones are left out.
-func (c Counts) Total() int { return c.Fixable + c.Unfixed }
+func (c Counts) Total() int { return c.Fixable + c.Awaiting + c.Unfixed }
 
 func (c *Counts) add(f Finding) {
 	if f.Inert != "" {
 		c.Inert++
 		return
 	}
-	if f.Fixable {
+	switch {
+	case f.FixableNow():
 		c.Fixable++
-	} else {
+	case f.Fixable:
+		c.Awaiting++
+	default:
 		c.Unfixed++
 	}
 	if f.KEV {
 		c.KEV++
+		if f.FixableNow() {
+			c.FixKEV++
+		}
 	}
 	if Actionable(f) {
 		c.Actionable++
@@ -187,21 +247,28 @@ func (c *Counts) add(f Finding) {
 // Value is the source's exposure.
 func (c Counts) Value() Value { return Value{c.Expected, c.KEV} }
 
+// FixValue is the source's fixable-now exposure.
+func (c Counts) FixValue() Value { return Value{c.FixExp, c.FixKEV} }
+
 // Plus sums two tallies.
 func (c Counts) Plus(o Counts) Counts {
-	return Counts{Fixable: c.Fixable + o.Fixable, Unfixed: c.Unfixed + o.Unfixed, KEV: c.KEV + o.KEV,
-		Actionable: c.Actionable + o.Actionable, Expected: c.Expected + o.Expected, Inert: c.Inert + o.Inert}
+	return Counts{Fixable: c.Fixable + o.Fixable, Awaiting: c.Awaiting + o.Awaiting, Unfixed: c.Unfixed + o.Unfixed,
+		KEV: c.KEV + o.KEV, Actionable: c.Actionable + o.Actionable, Expected: c.Expected + o.Expected,
+		FixExp: c.FixExp + o.FixExp, FixKEV: c.FixKEV + o.FixKEV, Inert: c.Inert + o.Inert}
 }
 
 // Exposure is a host's exposure with the facts behind it, as stored on the
 // scan (JSON) and shown in the UI and reviews.
 type Exposure struct {
-	Expected       float64  `json:"expected"` // expected exploitable vulnerabilities
-	Band           string   `json:"band"`
-	OS             Counts   `json:"os"`
-	Containers     Counts   `json:"containers"`
-	Software       Counts   `json:"software"`
-	EscapeProne    []string `json:"escape_prone,omitempty"` // containers with findings that can reach the host
+	Expected    float64  `json:"expected"` // expected exploitable vulnerabilities
+	Band        string   `json:"band"`
+	OS          Counts   `json:"os"`
+	Containers  Counts   `json:"containers"`
+	Software    Counts   `json:"software"`
+	EscapeProne []string `json:"escape_prone,omitempty"` // containers with findings that can reach the host
+	// Holds says why fixes that exist cannot be applied, per source, e.g.
+	// "container ost: awaiting a new image from the maintainer".
+	Holds          []string `json:"holds,omitempty"`
 	Unowned        int      `json:"unowned,omitempty"`
 	RunningUnowned int      `json:"running_unowned,omitempty"`
 	PrivilegedLXC  bool     `json:"privileged_lxc,omitempty"`
@@ -219,6 +286,15 @@ func (e Exposure) KEV() int { return e.OS.KEV + e.Containers.KEV + e.Software.KE
 
 // Value is the host's exposure.
 func (e Exposure) Value() Value { return Value{e.Expected, e.KEV()} }
+
+// Fixable is the host's fixable-now exposure: the share of Value an action
+// labrat offers would remove.
+func (e Exposure) Fixable() Value {
+	return e.OS.FixValue().Add(e.Containers.FixValue()).Add(e.Software.FixValue())
+}
+
+// Awaiting is the number of findings whose fix exists but cannot be applied.
+func (e Exposure) Awaiting() int { return e.OS.Awaiting + e.Containers.Awaiting + e.Software.Awaiting }
 
 // Total is the number of findings from every source.
 func (e Exposure) Total() int { return e.OS.Total() + e.Containers.Total() + e.Software.Total() }
@@ -242,19 +318,58 @@ type ContainerInput struct {
 	Running  bool
 	Escape   []string // privileged, pid-host, net-host, docker-sock, cap-sys-admin
 	Findings []Finding
+	// Hold is why no action labrat offers gets this container a newer image
+	// (see patch.ContainerHold); "" when an update or rebuild is available.
+	// It holds every fix in the image.
+	Hold string
+}
+
+// EscapeProne reports whether runtime flags let a breakout reach the host:
+// privileged, pid-host, docker-sock or cap-sys-admin. net-host shares the
+// host's network but gives no path to root on it, so it does not count.
+func EscapeProne(flags []string) bool {
+	for _, f := range flags {
+		if f != "net-host" {
+			return true
+		}
+	}
+	return false
+}
+
+// findings are the container's findings with its hold applied.
+func (c ContainerInput) findings() []Finding {
+	if c.Hold == "" {
+		return c.Findings
+	}
+	out := make([]Finding, len(c.Findings))
+	for i, f := range c.Findings {
+		if f.Fixable && f.Hold == "" {
+			f.Hold = c.Hold
+		}
+		out[i] = f
+	}
+	return out
 }
 
 // ContainerValue is a container's exposure: its image's findings, ×
 // EscapeFactor when it is escape-prone and × StoppedFactor when stopped.
 func ContainerValue(c ContainerInput) Value {
-	v := FindingsValue(c.Findings)
-	if len(c.Escape) > 0 {
-		v = v.Scale(EscapeFactor)
+	v, _ := ContainerSplit(c)
+	return v
+}
+
+// ContainerSplit is a container's exposure and its fixable-now share, with
+// the same multipliers on both.
+func ContainerSplit(c ContainerInput) (total, fix Value) {
+	total, fix = FindingsSplit(c.findings())
+	f := 1.0
+	if EscapeProne(c.Escape) {
+		f *= EscapeFactor
 	}
 	if !c.Running {
-		v = v.Scale(StoppedFactor)
+		f *= StoppedFactor
 	}
-	return v
+	return total.Scale(f), fix.Scale(f)
 }
 
 // HostInput is everything a host's exposure is computed from.
@@ -278,13 +393,18 @@ func HostExposure(in HostInput) Exposure {
 		e.OS.add(f)
 		top = append(top, placed{f, ""})
 	}
-	e.OS.Expected = FindingsValue(in.OS).Expected
+	t, fx := FindingsSplit(in.OS)
+	e.OS.Expected, e.OS.FixExp = t.Expected, fx.Expected
+	if e.OS.Awaiting > 0 {
+		e.Holds = append(e.Holds, fmt.Sprintf("OS packages: %s fixed upstream but not offered to this host", plural(e.OS.Awaiting, "finding", "findings")))
+	}
 
 	for _, f := range in.Software {
 		e.Software.add(f)
 		top = append(top, placed{f, "software outside the package manager"})
 	}
-	e.Software.Expected = FindingsValue(in.Software).Expected
+	t, fx = FindingsSplit(in.Software)
+	e.Software.Expected, e.Software.FixExp = t.Expected, fx.Expected
 
 	type scored struct {
 		name string
@@ -292,13 +412,21 @@ func HostExposure(in HostInput) Exposure {
 	}
 	var worst []scored
 	for _, c := range in.Containers {
-		for _, f := range c.Findings {
+		held := 0
+		for _, f := range c.findings() {
 			e.Containers.add(f)
 			top = append(top, placed{f, "container " + c.Name})
+			if f.Inert == "" && f.Fixable && !f.FixableNow() {
+				held++
+			}
 		}
-		v := ContainerValue(c)
+		v, fv := ContainerSplit(c)
 		e.Containers.Expected += v.Expected
-		if len(c.Escape) > 0 && len(c.Findings) > 0 {
+		e.Containers.FixExp += fv.Expected
+		if held > 0 && c.Hold != "" {
+			e.Holds = append(e.Holds, "container "+c.Name+": "+c.Hold)
+		}
+		if EscapeProne(c.Escape) && len(c.Findings) > 0 {
 			e.EscapeProne = append(e.EscapeProne, c.Name)
 		}
 		if v.Expected > 0 {
@@ -331,8 +459,8 @@ func HostExposure(in HostInput) Exposure {
 		e.Reasons = append(e.Reasons, fmt.Sprintf("%s that no package owns", plural(in.Unowned, "executable", "executables")))
 	}
 	if e.OS.Expected >= BandLow {
-		e.Reasons = append(e.Reasons, fmt.Sprintf("OS packages: ≈%s likely exploitable (%d of %d findings actionable: %d fixable, %d unfixed)",
-			FormatExpected(e.OS.Expected), e.OS.Actionable, e.OS.Total(), e.OS.Fixable, e.OS.Unfixed))
+		e.Reasons = append(e.Reasons, fmt.Sprintf("OS packages: ≈%s likely exploitable (%d of %d findings actionable: %d fixable now, %d awaiting a fix, %d unfixed)",
+			FormatExpected(e.OS.Expected), e.OS.Actionable, e.OS.Total(), e.OS.Fixable, e.OS.Awaiting, e.OS.Unfixed))
 	}
 	sort.SliceStable(worst, func(a, b int) bool { return worst[a].v > worst[b].v })
 	for i, w := range worst {
@@ -396,7 +524,7 @@ func why(e Exposure, fs []placed) string {
 		return ""
 	}
 	var kev []placed
-	var best *placed
+	var best, bestFix *placed
 	for i := range fs {
 		p := &fs[i]
 		if p.f.Inert != "" {
@@ -408,6 +536,9 @@ func why(e Exposure, fs []placed) string {
 		if LeafValue(p.f) > 0 && (best == nil || LeafValue(p.f) > LeafValue(best.f)) {
 			best = p
 		}
+		if p.f.FixableNow() && LeafValue(p.f) > 0 && (bestFix == nil || LeafValue(p.f) > LeafValue(bestFix.f)) {
+			bestFix = p
+		}
 	}
 	if len(kev) > 0 {
 		sort.SliceStable(kev, func(a, b int) bool { return kev[a].f.CVSS > kev[b].f.CVSS })
@@ -415,11 +546,28 @@ func why(e Exposure, fs []placed) string {
 		if len(kev) > 1 {
 			more = fmt.Sprintf(", and %d more", len(kev)-1)
 		}
-		return fmt.Sprintf("%s: %s (%s%s)", e.Band, plural(len(kev), "known exploited", "known exploited"), describe(kev[0]), more)
+		line := fmt.Sprintf("%s: %s (%s%s)", e.Band, plural(len(kev), "known exploited", "known exploited"), describe(kev[0]), more)
+		if e.Fixable().KEV == 0 {
+			line += "; no fix applicable yet: mitigate"
+		}
+		return line
 	}
-	line := fmt.Sprintf("%s: ≈%s likely exploitable", e.Band, FormatExpected(e.Expected))
+	fix := e.Fixable()
+	line := fmt.Sprintf("%s: ≈%s likely exploitable, ≈%s fixable now", e.Band, FormatExpected(e.Expected), FormatExpected(fix.Expected))
+	if fix.Expected >= BandLow {
+		if bestFix != nil {
+			line += fmt.Sprintf("; likeliest fixable %s, EPSS %.0f%%", describe(*bestFix), bestFix.f.EPSS*100)
+		}
+		return line
+	}
 	if best != nil {
 		line += fmt.Sprintf("; likeliest %s, EPSS %.0f%%", describe(*best), best.f.EPSS*100)
+		switch {
+		case best.f.Hold != "":
+			line += "; nothing applicable yet: " + best.f.Hold
+		case !best.f.Fixable:
+			line += "; nothing applicable yet: no fixed version released"
+		}
 	}
 	return line
 }

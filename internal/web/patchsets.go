@@ -294,7 +294,7 @@ func (s *Server) patchSubmit(w http.ResponseWriter, r *http.Request) {
 	if len(res.Queued) == 0 {
 		key = "err"
 	}
-	redirectMsg(w, r, "/jobs", key, res.summary())
+	redirectMsg(w, r, "/?tab=tasks", key, res.summary())
 }
 
 func (s *Server) apiPatchPlan(w http.ResponseWriter, r *http.Request) {

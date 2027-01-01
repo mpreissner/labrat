@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
 	"path"
 	"sort"
 	"strconv"
@@ -73,18 +74,11 @@ var funcs = template.FuncMap{
 		}
 		return "unknown"
 	},
-	"sev": func(score float64) string {
-		switch {
-		case score >= 9:
-			return "critical"
-		case score >= 7:
-			return "high"
-		case score >= 4:
-			return "medium"
-		case score > 0:
-			return "low"
-		}
-		return "none"
+	"sev":  sevOf,
+	"list": func(xs ...string) []string { return xs },
+	// th builds a sortable column header for the sorth template; q may be nil.
+	"th": func(q *query, key, label string, num bool) map[string]any {
+		return map[string]any{"Q": q, "Key": key, "Label": label, "Num": num}
 	},
 	"hostURL": func(id string) string { return "/hosts/" + id },
 	// xp formats an expected count of exploitable vulnerabilities.
@@ -173,21 +167,29 @@ var jobStatuses = []string{"running", "queued", "ok", "degraded", "failed", "rol
 // on the Tasks tab.
 func (s *Server) datacenter(w http.ResponseWriter, r *http.Request, hosts, scoped, other []*store.Host, t totals) {
 	ctx := r.Context()
-	tabs := []tab{{"summary", "Summary", 0}, {"hosts", "Hosts", len(scoped)}, {"vulns", "Vulnerabilities", 0}, {"tasks", "Tasks", 0}}
+	tabs := []tab{{"summary", "Dashboard", 0}, {"hosts", "Hosts", len(scoped)}, {"vulns", "Vulnerabilities", 0}, {"containers", "Containers", 0}, {"tasks", "Tasks", 0}}
 	sel := pickTab(r, tabs)
 	var openJob int64
-	if strings.HasPrefix(r.URL.Path, "/jobs") {
+	if strings.HasPrefix(r.URL.Path, "/jobs/") {
 		sel = "tasks"
 		openJob, _ = strconv.ParseInt(r.PathValue("id"), 10, 64)
 	}
+	q := newQuery(r, sel)
 	data := map[string]any{
-		"Title": "Datacenter", "Tabs": tabs, "Tab": sel, "Hosts": scoped, "Other": other, "T": t,
-		"PVE": s.PVE != nil, "OpenJob": openJob,
-		// absolute links: the same tabs show on / and on /jobs, where a bare
-		// ?tab= would stay on the Tasks tab.
-		"TabHrefs": map[string]string{"summary": "/", "hosts": "/?tab=hosts", "vulns": "/?tab=vulns", "tasks": "/jobs"},
+		"Title": "Datacenter", "Tabs": tabs, "Tab": sel, "Other": other, "T": t,
+		"PVE": s.PVE != nil, "OpenJob": openJob, "Q": q,
+		// absolute links: the same tabs show on / and on /jobs/{id}, where a
+		// bare ?tab= would stay on the job.
+		"TabHrefs":  map[string]string{"summary": "/", "hosts": "/?tab=hosts", "vulns": "/?tab=vulns", "containers": "/?tab=containers", "tasks": "/?tab=tasks"},
+		"HostCount": len(scoped),
+	}
+	if n, err := s.containerCount(ctx, scoped); err == nil && n > 0 {
+		tabs[3].Count = n
 	}
 	switch sel {
+	case "hosts":
+		data["Hosts"] = hostsTable{Rows: filterHosts(hostItems(scoped), q, time.Now()), Q: q}
+		data["HostFilters"] = hostFilters
 	case "summary":
 		data["Active"], data["Waiting"] = s.activeJobs(ctx), s.Runner.Waiting()
 		x := exposureRollup(hosts)
@@ -204,12 +206,21 @@ func (s *Server) datacenter(w http.ResponseWriter, r *http.Request, hosts, scope
 			src = ""
 		}
 		showInert := r.URL.Query().Get("inert") == "1"
-		roll, more, inert, err := s.vulnRollup(ctx, hosts, src, showInert)
+		roll, inert, err := s.vulnRollup(ctx, hosts, src, showInert)
 		if err != nil {
 			s.fail(w, r, err)
 			return
 		}
+		roll, more := filterVulns(roll, q)
 		data["Roll"], data["RollMore"], data["Src"], data["Inert"], data["ShowInert"] = roll, more, src, inert, showInert
+		data["Sevs"] = []string{"critical", "high", "medium", "low"}
+	case "containers":
+		items, err := s.containerItems(ctx, hosts)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		data["Containers"], data["ContainerTotal"] = filterContainers(items, q), len(items)
 	case "tasks":
 		data["Title"] = "Tasks"
 		jobs, err := s.Store.Jobs(ctx, "", 200)
@@ -460,7 +471,7 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	// the review after the user confirms.
 	reviewing := busy && active.Kind == patch.KindReview
 	data := map[string]any{
-		"Title": h.Name, "D": d, "Tabs": tabs, "Tab": sel, "Guests": guests, "Roll": roll, "NodeX": nodeX,
+		"Title": h.Name, "D": d, "Tabs": tabs, "Tab": sel, "Guests": hostsTable{Rows: hostItems(guests)}, "Roll": roll, "NodeX": nodeX,
 		"Busy": busy && !reviewing, "Reviewing": reviewing, "ActiveJob": active, "LLM": s.llmEnabled(ctx),
 		"SelfHost": s.Runner.IsSelfHost(id), "SelfLimits": selfLimits, "Inert": inert, "ShowInert": showInert,
 		"Sets": map[string]int{
@@ -734,8 +745,19 @@ func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
 
 // ---- jobs ----
 
+// jobsPage: the task list is the Datacenter Tasks tab.
 func (s *Server) jobsPage(w http.ResponseWriter, r *http.Request) {
-	s.dashboard(w, r)
+	v := url.Values{}
+	for _, k := range []string{"status", "kind", "msg", "err"} {
+		if x := r.URL.Query().Get(k); x != "" {
+			v.Set(k, x)
+		}
+	}
+	to := "/?tab=tasks"
+	if e := v.Encode(); e != "" {
+		to += "&" + e
+	}
+	http.Redirect(w, r, to, http.StatusSeeOther)
 }
 
 func (s *Server) loadJob(r *http.Request) (*store.Job, []store.LogLine, error) {

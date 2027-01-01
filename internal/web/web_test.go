@@ -168,7 +168,7 @@ func TestAuthAndPages(t *testing.T) {
 		"/hosts/qemu/101?tab=containers": {"proxy", "edge / proxy", "newer image", "1 critical", "1 low", "1 of 2 fixed upstream"},
 		"/hosts/node/pve1":               {"pve1"},
 		"/hosts/lxc/200":                 {"appliance"},
-		"/jobs":                          {"web01", `href="/?tab=hosts"`, `href="/?tab=vulns"`},
+		"/?tab=tasks":                    {"web01", `href="/?tab=hosts"`, `href="/?tab=vulns"`, `href="/?tab=containers"`},
 		"/jobs/1":                        {`data-open-job="1"`, "degraded"},
 		"/jobs/1/log":                    {"hello &lt;world&gt;"},
 		"/settings":                      {"ssh-ed25519", "Container scanning", "mirror.gcr.io/aquasec/trivy"},
@@ -434,7 +434,7 @@ func TestPatchSets(t *testing.T) {
 	}
 
 	loc := submit(scan, nil)
-	if !strings.HasPrefix(loc, "/jobs?msg=") || !strings.Contains(loc, "Queued 1 job; 1 skipped") || !strings.Contains(loc, "pve1") {
+	if !strings.HasPrefix(loc, "/?tab=tasks&msg=") || !strings.Contains(loc, "Queued 1 job; 1 skipped") || !strings.Contains(loc, "pve1") {
 		t.Fatalf("submit redirected to %q", loc)
 	}
 	if j, _ := st.Job(ctx, rid); j.Status != "failed" || !strings.Contains(j.Error, "superseded") {

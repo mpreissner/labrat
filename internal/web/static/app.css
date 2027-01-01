@@ -100,6 +100,15 @@ input,select{font:inherit;padding:5px 8px;border-radius:6px;border:1px solid var
 .tile{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
 .tile b{display:block;font-size:1.5rem}.tile span{color:var(--muted);font-size:12px}
 .tile.hot b{color:var(--bad)}.tile.warm b{color:var(--warn)}
+a.tile{color:var(--fg);transition:border-color .12s}
+a.tile:hover{text-decoration:none;border-color:var(--accent)}
+a.tile:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.listbar{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin:6px 0 10px}
+.listbar input[type=search]{min-width:240px}
+.chips .sep{width:1px;background:var(--line);margin:0 4px}
+.grid th.num,.grid td.num{text-align:right;font-variant-numeric:tabular-nums}
+.grid th a{color:inherit}
+.pane-all{float:right;text-transform:none;letter-spacing:0;font-weight:400}
 table.grid{width:100%;border-collapse:separate;border-spacing:0;background:var(--card);border:1px solid var(--line);border-radius:8px}
 .grid th,.grid td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
 .grid th{font-size:11.5px;text-transform:uppercase;letter-spacing:.03em;color:var(--muted);position:sticky;top:0;background:var(--card);z-index:1}

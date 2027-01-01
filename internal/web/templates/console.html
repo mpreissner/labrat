@@ -13,10 +13,6 @@
 <header class="top">
   <button class="icon tree-toggle" type="button" data-toggle-tree aria-label="Resources">☰</button>
   <a class="brand" href="/" title="labrat {{.Version}}">labrat</a>
-  <nav hx-boost="true" hx-target="#workspace" hx-swap="outerHTML">
-    <a href="/" {{if eq .Path "/"}}class="on"{{end}}>Datacenter</a>
-    <a href="/jobs" {{if eq .Path "/jobs"}}class="on"{{end}}>Tasks</a>
-  </nav>
   <span class="spacer"></span>
   <button class="icon" type="button" data-theme-toggle aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
   <a class="icon" href="/settings" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML" aria-label="Settings" title="Settings"><svg class="ic"><use href="/static/icons.svg#gear"/></svg></a>

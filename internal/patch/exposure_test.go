@@ -2,6 +2,7 @@ package patch
 
 import (
 	"context"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -39,6 +40,9 @@ func TestScanExposure(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	_ = st.PutEPSS(ctx, "CVE-2099-0001", 0.4, 0.9)
+	_ = st.PutEPSS(ctx, "CVE-2099-0002", 0.2, 0.8)
+
 	finish := func(hostID string, privileged bool, cs []store.Container) int64 {
 		t.Helper()
 		id, err := st.StartScan(ctx, hostID)
@@ -64,9 +68,9 @@ func TestScanExposure(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := risk.ParseExposure(sc.Exposure)
-	// 80 (CVSS 9.8) + 10 escape-prone
-	if sc.ExposureScore != 90 || sc.ExposureBand != "critical" || e.Score != 90 {
-		t.Fatalf("exposure %d %s %+v", sc.ExposureScore, sc.ExposureBand, e)
+	// EPSS 0.4 + 0.2, × 1.5 escape-prone
+	if math.Abs(sc.ExposureValue-0.9) > 1e-9 || sc.ExposureBand != "medium" || sc.ExposureValue != e.Expected {
+		t.Fatalf("exposure %v %s %+v", sc.ExposureValue, sc.ExposureBand, e)
 	}
 	if e.Containers.Total() != 2 || e.Containers.Fixable != 1 || len(e.EscapeProne) != 1 || !e.PrivilegedLXC {
 		t.Errorf("exposure facts %+v", e)
@@ -74,14 +78,14 @@ func TestScanExposure(t *testing.T) {
 
 	// the other host running the image was refreshed too: stopped counts half
 	o, _ := st.Scan(ctx, other)
-	if o.ExposureScore != 40 || o.ExposureBand != "medium" {
-		t.Errorf("other host exposure %d %s", o.ExposureScore, o.ExposureBand)
+	if math.Abs(o.ExposureValue-0.3) > 1e-9 || o.ExposureBand != "low" {
+		t.Errorf("other host exposure %v %s", o.ExposureValue, o.ExposureBand)
 	}
 
 	// startup backfill yields the same result
 	_ = st.SetScanExposure(ctx, id, 0, "", "{}")
 	r.RefreshAllExposure(ctx)
-	if sc, _ = st.Scan(ctx, id); sc.ExposureScore != 90 {
-		t.Errorf("backfill exposure %d", sc.ExposureScore)
+	if sc, _ = st.Scan(ctx, id); math.Abs(sc.ExposureValue-0.9) > 1e-9 {
+		t.Errorf("backfill exposure %v", sc.ExposureValue)
 	}
 }

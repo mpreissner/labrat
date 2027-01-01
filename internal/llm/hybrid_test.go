@@ -193,14 +193,14 @@ func TestExposureInReviews(t *testing.T) {
 			Containers:    []risk.ContainerInput{{Name: "agent", Running: true, Escape: []string{"docker-sock"}, Findings: []risk.Finding{{KEV: true}}}},
 			PrivilegedLXC: true,
 		}),
-		Containers: []ContainerFact{{Name: "agent", Image: "portainer/agent:2", Running: true, Escape: []string{"docker-sock"}, Score: 100, KEV: 1, Unfixed: 1, Outdated: true}},
+		Containers: []ContainerFact{{Name: "agent", Image: "portainer/agent:2", Running: true, Escape: []string{"docker-sock"}, Value: risk.Value{Expected: 1.5, KEV: 1}, KEV: 1, Unfixed: 1, Outdated: true}},
 	}
 	p := BuildSynthesisPrompt(h, sc, us, []*store.UpdateEval{low}, nil, hc)
 	for _, w := range []string{
-		"Security exposure (rule-based, every source, for context): 100/100 (critical)",
+		"Security exposure (rule-based, every source, for context): about 1.5 likely exploitable vulnerabilities, the sum of each finding's EPSS with KEV findings counted as 1 (critical)",
 		"Container image findings (not fixed by these updates): 1 (KEV: 1)",
 		"privileged LXC",
-		"- agent (portainer/agent:2, running): score 100; 1 findings, 1 KEV, 0 fixed in newer packages; escape-prone: docker-sock; a newer image is published under its tag",
+		"- agent (portainer/agent:2, running): ≈1.5 likely exploitable; 1 findings, 1 KEV, 0 fixed in newer packages; escape-prone: docker-sock; a newer image is published under its tag",
 	} {
 		if !strings.Contains(p, w) {
 			t.Errorf("synthesis prompt missing %q:\n%s", w, p)

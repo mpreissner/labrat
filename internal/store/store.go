@@ -148,7 +148,8 @@ func Open(path string) (*Store, error) {
 // addedColumns are columns added to tables after their first release. The
 // CREATE TABLE statements leave them out; Open adds any that are missing.
 var addedColumns = []struct{ table, column, decl string }{
-	{"scans", "exposure_score", "INTEGER NOT NULL DEFAULT 0"},
+	{"scans", "exposure_score", "INTEGER NOT NULL DEFAULT 0"}, // unused since exposure_value
+	{"scans", "exposure_value", "REAL NOT NULL DEFAULT 0"},
 	{"scans", "exposure_band", "TEXT NOT NULL DEFAULT ''"},
 	{"scans", "exposure", "TEXT NOT NULL DEFAULT '{}'"},
 	{"scans", "privileged", "INTEGER NOT NULL DEFAULT 0"},      // privileged LXC (uid map is the identity)
@@ -419,11 +420,12 @@ type Scan struct {
 	LLMReview      string   `json:"llm_review,omitempty"` // JSON
 	UpdateCount    int      `json:"update_count"`
 	// Exposure is the security measure (risk.HostExposure); the Risk fields
-	// above are update risk. Exposure is the JSON of risk.Exposure.
-	ExposureScore int    `json:"exposure_score"`
-	ExposureBand  string `json:"exposure_band"`
-	Exposure      string `json:"-"`
-	Privileged    bool   `json:"privileged,omitempty"` // a privileged LXC
+	// above are update risk. ExposureValue is expected exploitable
+	// vulnerabilities; Exposure is the JSON of risk.Exposure.
+	ExposureValue float64 `json:"exposure_value"`
+	ExposureBand  string  `json:"exposure_band"`
+	Exposure      string  `json:"-"`
+	Privileged    bool    `json:"privileged,omitempty"` // a privileged LXC
 }
 
 func (s *Store) StartScan(ctx context.Context, hostID string) (int64, error) {
@@ -513,8 +515,8 @@ func (s *Store) FinishScan(ctx context.Context, r *ScanResult) error {
 }
 
 // SetScanExposure stores a scan's exposure.
-func (s *Store) SetScanExposure(ctx context.Context, scanID int64, score int, band, exposure string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE scans SET exposure_score=?,exposure_band=?,exposure=? WHERE id=?`, score, band, exposure, scanID)
+func (s *Store) SetScanExposure(ctx context.Context, scanID int64, value float64, band, exposure string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE scans SET exposure_value=?,exposure_band=?,exposure=? WHERE id=?`, value, band, exposure, scanID)
 	return err
 }
 
@@ -564,10 +566,10 @@ func (s *Store) Scan(ctx context.Context, id int64) (*Scan, error) {
 	var warnings, failed, inUse string
 	err := s.db.QueryRowContext(ctx, `SELECT id,host_id,started_at,finished_at,status,error,warnings,platform,os_name,ecosystem,package_count,
 		reboot_required,failed_services,in_use,risk_score,risk_band,vuln_fixable,vuln_open,vuln_kev,max_cvss,llm_review,
-		(SELECT COUNT(*) FROM updates u WHERE u.scan_id=scans.id),exposure_score,exposure_band,exposure,privileged FROM scans WHERE id=?`, id).Scan(
+		(SELECT COUNT(*) FROM updates u WHERE u.scan_id=scans.id),exposure_value,exposure_band,exposure,privileged FROM scans WHERE id=?`, id).Scan(
 		&sc.ID, &sc.HostID, &sc.StartedAt, &sc.FinishedAt, &sc.Status, &sc.Error, &warnings, &sc.Platform, &sc.OSName, &sc.Ecosystem,
 		&sc.PackageCount, &sc.RebootRequired, &failed, &inUse, &sc.RiskScore, &sc.RiskBand, &sc.VulnFixable, &sc.VulnOpen, &sc.VulnKEV,
-		&sc.MaxCVSS, &sc.LLMReview, &sc.UpdateCount, &sc.ExposureScore, &sc.ExposureBand, &sc.Exposure, &sc.Privileged)
+		&sc.MaxCVSS, &sc.LLMReview, &sc.UpdateCount, &sc.ExposureValue, &sc.ExposureBand, &sc.Exposure, &sc.Privileged)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

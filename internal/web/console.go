@@ -46,9 +46,9 @@ type treeNode struct {
 	Updates int
 	Busy    bool
 	Tip     string
-	Exp     int    // exposure score
-	XBand   string // exposure band; empty when there is none to show
-	Open    bool   // default state before the user toggles it
+	Exp     risk.Value // exposure
+	XBand   string     // exposure band; empty when there is none to show
+	Open    bool       // default state before the user toggles it
 	Kids    []*treeNode
 }
 
@@ -79,7 +79,7 @@ func (s *Server) treeData(ctx context.Context) *treeNode {
 		return n
 	}
 	x := exposureRollup(hosts)
-	root.setExposure(x.Score, x.Band)
+	root.setExposure(x.Value)
 	score := patch.NewContainerScorer(s.Store)
 	oos := &treeNode{Key: "oos", Name: "Out of scope", Icon: "folder", Tip: "Excluded, tagged labrat-ignore, or gone from Proxmox"}
 	for _, h := range hosts {
@@ -102,7 +102,7 @@ func (s *Server) treeData(ctx context.Context) *treeNode {
 			sort.Slice(cs, func(i, j int) bool { return cs[i].Name < cs[j].Name })
 			for _, c := range cs {
 				k := containerRow(h, c)
-				k.setExposure(score.Score(ctx, c), "")
+				k.setExposure(score.Value(ctx, c))
 				row.Kids = append(row.Kids, k)
 			}
 		}
@@ -115,7 +115,7 @@ func (s *Server) treeData(ctx context.Context) *treeNode {
 	sort.Strings(names)
 	for _, n := range names {
 		if nx, ok := x.Nodes[n]; ok {
-			nodes[n].setExposure(nx.Score, nx.Band)
+			nodes[n].setExposure(nx.Value)
 		}
 		root.Kids = append(root.Kids, nodes[n])
 	}
@@ -126,16 +126,12 @@ func (s *Server) treeData(ctx context.Context) *treeNode {
 	return root
 }
 
-// setExposure shows score on the row, with band when it is known.
-func (t *treeNode) setExposure(score int, band string) {
-	if score <= 0 {
-		t.Exp, t.XBand = 0, ""
-		return
+// setExposure shows v on the row; nothing when there is none.
+func (t *treeNode) setExposure(v risk.Value) {
+	t.Exp, t.XBand = v, ""
+	if !v.IsZero() {
+		t.XBand = v.Band()
 	}
-	if band == "" {
-		band = risk.ExposureBand(score)
-	}
-	t.Exp, t.XBand = score, band
 }
 
 func nodeName(h *store.Host) string {
@@ -186,7 +182,7 @@ func hostRow(h *store.Host, busy bool) *treeNode {
 		tip = append(tip, "job running")
 	}
 	if h.InScope() && h.Scan != nil {
-		t.setExposure(h.Scan.ExposureScore, h.Scan.ExposureBand)
+		t.setExposure(risk.Value{Expected: h.Scan.ExposureValue, KEV: risk.ParseExposure(h.Scan.Exposure).KEV()})
 	}
 	t.Tip = strings.Join(tip, " · ")
 	return t

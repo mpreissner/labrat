@@ -131,7 +131,7 @@ func (r *Runner) refreshExposure(ctx context.Context, jobID, scanID int64, cr *c
 			continue
 		}
 		if id == scanID {
-			r.logf(ctx, jobID, "exposure %d (%s)", e.Score, e.Band)
+			r.logf(ctx, jobID, "exposure ≈%s likely exploitable (%s)", risk.FormatExpected(e.Expected), e.Band)
 		}
 	}
 }
@@ -141,7 +141,7 @@ func (r *Runner) storeExposure(ctx context.Context, scanID int64, imgs imageFind
 	if err != nil {
 		return e, err
 	}
-	return e, r.Store.SetScanExposure(ctx, scanID, e.Score, e.Band, e.JSON())
+	return e, r.Store.SetScanExposure(ctx, scanID, e.Expected, e.Band, e.JSON())
 }
 
 // RefreshAllExposure recomputes the exposure of every host's last scan: at
@@ -184,7 +184,7 @@ func (r *Runner) hostContext(ctx context.Context, sc *store.Scan) *llm.HostConte
 		}
 		in := risk.ContainerInput{Name: c.Name, Running: c.State == "running", Escape: c.Escape, Findings: fs}
 		f := llm.ContainerFact{
-			Name: c.Name, Image: c.ImageRef, Running: in.Running, Escape: c.Escape, Score: risk.ContainerScore(in),
+			Name: c.Name, Image: c.ImageRef, Running: in.Running, Escape: c.Escape, Value: risk.ContainerValue(in),
 			Outdated: c.UpdateStatus == containers.StatusOutdated,
 		}
 		for _, x := range fs {
@@ -199,7 +199,7 @@ func (r *Runner) hostContext(ctx context.Context, sc *store.Scan) *llm.HostConte
 		}
 		hc.Containers = append(hc.Containers, f)
 	}
-	sort.SliceStable(hc.Containers, func(a, b int) bool { return hc.Containers[a].Score > hc.Containers[b].Score })
+	sort.SliceStable(hc.Containers, func(a, b int) bool { return hc.Containers[a].Value.Expected > hc.Containers[b].Value.Expected })
 	return hc
 }
 
@@ -214,12 +214,12 @@ func NewContainerScorer(st *store.Store) *ContainerScorer {
 	return &ContainerScorer{st: st, imgs: imageFindings{}}
 }
 
-// Score returns c's exposure score; 0 when its image has no findings or
-// they cannot be read.
-func (s *ContainerScorer) Score(ctx context.Context, c store.Container) int {
+// Value returns c's exposure; zero when its image has no findings or they
+// cannot be read.
+func (s *ContainerScorer) Value(ctx context.Context, c store.Container) risk.Value {
 	fs, err := s.imgs.get(ctx, s.st, c.ImageID)
 	if err != nil {
-		return 0
+		return risk.Value{}
 	}
-	return risk.ContainerScore(risk.ContainerInput{Name: c.Name, Running: c.State == "running", Escape: c.Escape, Findings: fs})
+	return risk.ContainerValue(risk.ContainerInput{Name: c.Name, Running: c.State == "running", Escape: c.Escape, Findings: fs})
 }

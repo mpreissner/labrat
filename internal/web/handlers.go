@@ -86,6 +86,8 @@ var funcs = template.FuncMap{
 		return "none"
 	},
 	"hostURL": func(id string) string { return "/hosts/" + id },
+	// xp formats an expected count of exploitable vulnerabilities.
+	"xp": risk.FormatExpected,
 	// optsummary describes a job's patch set, e.g. "security, 12 packages".
 	"optsummary": func(raw string) string { return patch.ParseOptions(raw).Summary() },
 }

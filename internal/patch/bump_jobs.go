@@ -47,6 +47,9 @@ func bumpCandidates(c store.Container) containers.TagCandidates {
 
 // BumpEligibility is the version-bump verdict for one scanned container.
 func BumpEligibility(c store.Container, excluded bool, group string) containers.Eligibility {
+	if e, stop := runtimeGate(c); stop {
+		return e
+	}
 	cmp := containers.Compose{Project: c.Project, Service: c.Service, Dir: c.ComposeDir, Files: c.ComposeFiles, Missing: c.ComposeMissing}
 	src := containers.TagSource{Kind: c.TagSource, File: c.TagFile, Var: c.TagVar, Note: c.TagNote}
 	return containers.BumpEligible(c.UpdateClass, cmp, c.OptOut, excluded, containers.IsSelf(c.ImageRef), group, bumpCandidates(c), src)
@@ -127,6 +130,9 @@ func (r *Runner) freezeBump(ctx context.Context, h *store.Host, opts *Options) e
 		}
 		if e := BumpEligibility(c, excl[c.Name], group); !e.OK {
 			return fmt.Errorf("%s shares its tag with the selected containers but cannot be bumped: %s", c.Name, e.Reason)
+		}
+		if r.IsSelfContainer(c) {
+			return fmt.Errorf("%s: %s", c.Name, SelfContainerReason)
 		}
 		ref, err := containers.ParseRef(c.ImageRef)
 		if err != nil {

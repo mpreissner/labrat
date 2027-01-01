@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mpreissner/labrat/internal/collect"
 	"github.com/mpreissner/labrat/internal/containers"
 	"github.com/mpreissner/labrat/internal/remote"
 	"github.com/mpreissner/labrat/internal/store"
@@ -48,8 +49,23 @@ var healthWait, healthPoll = 3 * time.Minute, 10 * time.Second
 
 // ContainerEligibility is the update verdict for one scanned container.
 func ContainerEligibility(c store.Container, excluded bool) containers.Eligibility {
+	if e, stop := runtimeGate(c); stop {
+		return e
+	}
 	cmp := containers.Compose{Project: c.Project, Service: c.Service, Dir: c.ComposeDir, Files: c.ComposeFiles, Missing: c.ComposeMissing}
 	return containers.Eligible(c.UpdateClass, c.UpdateStatus, cmp, c.OptOut, excluded, containers.IsSelf(c.ImageRef), c.ImageRef)
+}
+
+// runtimeGate refuses what labrat cannot update yet: its own container and
+// podman containers.
+func runtimeGate(c store.Container) (containers.Eligibility, bool) {
+	switch {
+	case containers.IsSelf(c.ImageRef):
+		return containers.Eligibility{Reason: SelfContainerReason}, true
+	case c.Runtime == collect.RuntimePodman:
+		return containers.Eligibility{Manual: true, Reason: PodmanReason}, true
+	}
+	return containers.Eligibility{}, false
 }
 
 // BulkSkip says why "update all eligible" leaves out a container that could
@@ -112,15 +128,18 @@ func (r *Runner) freezeContainers(ctx context.Context, h *store.Host, kind strin
 
 	var running []string
 	for _, c := range pick {
+		if r.IsSelfContainer(c) {
+			return fmt.Errorf("%s: %s", c.Name, SelfContainerReason)
+		}
+		if c.Runtime == collect.RuntimePodman {
+			return fmt.Errorf("%s: %s", c.Name, PodmanReason)
+		}
 		switch kind {
 		case KindContainerUpdate:
 			if e := ContainerEligibility(c, excl[c.Name]); !e.OK {
 				return fmt.Errorf("%s cannot be updated: %s", c.Name, e.Reason)
 			}
 		case KindContainerRemove:
-			if containers.IsSelf(c.ImageRef) {
-				return fmt.Errorf("%s is labrat's own container", c.Name)
-			}
 			if c.State == "running" || c.State == "restarting" || c.State == "paused" {
 				running = append(running, c.Name)
 			}
@@ -475,8 +494,8 @@ func (r *Runner) containerRemove(ctx context.Context, j *store.Job, h *store.Hos
 	}
 	targets := make([]containers.RemoveTarget, len(opts.Containers))
 	for i, c := range opts.Containers {
-		if containers.IsSelf(c.Image) {
-			return fmt.Errorf("%s is labrat's own container", c.Name)
+		if containers.IsSelf(c.Image) || r.Self().ContainerID == c.ID {
+			return fmt.Errorf("%s: %s", c.Name, SelfContainerReason)
 		}
 		targets[i] = containers.RemoveTarget{ID: c.ID, Name: c.Name, ImageID: c.ImageID}
 	}

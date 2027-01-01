@@ -60,6 +60,21 @@
 </section>
 
 <section class="card">
+  <h2>labrat's host</h2>
+  {{if .Self.HostID}}<p>labrat runs on <a href="{{hostURL .Self.HostID}}">{{.SelfName}}</a>{{if .Self.Override}} (set here){{else}} (detected){{end}}. labrat applies updates there without rebooting or restarting services, never rolls it back, and never touches its own container.</p>
+  {{else}}<div class="flash warn">labrat has not found its own host yet.{{with .Self.Note}} {{.}}{{end}} Nothing is blocked; pick the host below if labrat runs on a guest it manages.</div>{{end}}
+  <form method="post" action="/settings/self" class="row">
+    <label>labrat runs on
+      <select name="self_host">
+        <option value="">detect</option>
+        {{range .SelfHosts}}<option value="{{.ID}}" {{if eq .ID $.SelfOverride}}selected{{end}}>{{.Name}} ({{.ID}})</option>{{end}}
+      </select>
+    </label>
+    <button>Save</button>
+  </form>
+</section>
+
+<section class="card">
   <h2>Patching</h2>
   <p class="muted">Guest applies and rollbacks on the same Proxmox node run at most this many at a time, from the patch buttons, the host page and the API alike. The rest wait in the queue without holding a worker. Applying to a node itself takes it exclusively.</p>
   {{if and .NodeCount (ge (mul .NodeCount .PerNode) .Workers)}}<div class="flash warn">{{.NodeCount}} nodes × {{.PerNode}} lets applies use all {{.Workers}} workers, so scans wait while patching. Raise <code>LABRAT_WORKERS</code> or lower the limit.</div>{{end}}

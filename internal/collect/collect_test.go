@@ -456,3 +456,52 @@ func TestWaitScriptIgnoresShutdownHelper(t *testing.T) {
 		t.Error("wait script treats unattended-upgrade-shutdown as busy")
 	}
 }
+
+// podman prints bare image IDs, names without a slash and its own created
+// format; a quadlet container carries its unit and auto-update labels.
+func TestParsePodman(t *testing.T) {
+	id := strings.Repeat("c", 64)
+	img := strings.Repeat("d", 64)
+	ctr := id + "\tlabrat\tghcr.io/mpreissner/labrat:0.1\t" + img + "\trunning\t<no value>\t<no value>\tfalse\tprivate\tbridge\tnull\t/var/lib/labrat \t<no value>\t<no value>\t<no value>\tlabrat.service\tregistry\t"
+	cs, errs := ParseContainers([]string{"@@RUNTIME docker", "@@ERR docker is installed but its daemon is not reachable", "@@RUNTIME podman", ctr})
+	if errs == "" || len(cs) != 1 {
+		t.Fatalf("got %d containers, errs %q", len(cs), errs)
+	}
+	c := cs[0]
+	if c.Runtime != RuntimePodman || c.ImageID != "sha256:"+img || c.Name != "labrat" || c.SystemdUnit != "labrat.service" || c.AutoUpdate != "registry" || c.Project != "" || c.ComposeMissing {
+		t.Errorf("container %+v", c)
+	}
+
+	imgLine := img + "\t[\"ghcr.io/mpreissner/labrat:0.1\"]\t[]\tlinux/amd64\t2027-01-01 18:35:51.345774319 +0000 UTC\t{\"Labels\":{\"org.opencontainers.image.title\":\"labrat\"}}"
+	ims := ParseImages([]string{"@@RUNTIME podman", imgLine})
+	if len(ims) != 1 {
+		t.Fatalf("images %+v", ims)
+	}
+	if im := ims[0]; im.ID != "sha256:"+img || im.Runtime != RuntimePodman || im.Title != "labrat" || im.Created != "2027-01-01T18:35:51.345774319Z" {
+		t.Errorf("image %+v", im)
+	}
+
+	// 0.1.0 collector output (15 template fields + compose check) still parses.
+	old := id + "\t/web\tnginx:1\tsha256:" + img + "\trunning\tsite\tweb\tfalse\t\tbridge\tnull\t\t/srv\t/srv/c.yml\t\t0"
+	cs, _ = ParseContainers([]string{old})
+	if len(cs) != 1 || !cs[0].ComposeMissing || cs[0].Runtime != RuntimeDocker || cs[0].SystemdUnit != "" {
+		t.Errorf("old format %+v", cs)
+	}
+}
+
+func TestSelfApplyScript(t *testing.T) {
+	s, err := SelfApplyScript(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(s, "NEEDRESTART_SUSPEND=1") || strings.Contains(s, "NEEDRESTART_MODE=a") || !strings.Contains(s, "needrestart -b -r l") {
+		t.Error("self apply script does not hold needrestart back")
+	}
+	if i, j := strings.Index(s, "needrestart -b"), strings.Index(s, `echo "labrat: apply finished"`); i < 0 || j < i {
+		t.Error("restart list must come before the finish line")
+	}
+	out := "x\nlabrat: would restart cron.service\nlabrat: would restart ssh.service\nlabrat: apply finished\n"
+	if got := WouldRestart(out); strings.Join(got, ",") != "cron.service,ssh.service" {
+		t.Errorf("WouldRestart %v", got)
+	}
+}

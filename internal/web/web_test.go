@@ -694,3 +694,80 @@ func TestContainerBumpUI(t *testing.T) {
 		t.Error("manual tag source: want the manual reason, not a bump form")
 	}
 }
+
+func TestSelfGuardUI(t *testing.T) {
+	ts, st, c := newTestServer(t)
+	ctx := context.Background()
+	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
+
+	_, body := get(t, c, ts.URL+"/settings")
+	if !strings.Contains(body, "labrat has not found its own host yet") {
+		t.Error("settings lacks the not-found notice")
+	}
+	r := post(t, c, ts, "/settings/self", url.Values{"self_host": {"node/pve1"}}, ts.URL)
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "err=") {
+		t.Errorf("node as labrat's host redirected to %q", loc)
+	}
+	post(t, c, ts, "/settings/self", url.Values{"self_host": {"qemu/101"}}, ts.URL)
+	if v := st.Setting(ctx, patch.SettingSelfOverride); v != "qemu/101" {
+		t.Fatalf("self_override = %q", v)
+	}
+	_, body = get(t, c, ts.URL+"/settings")
+	if strings.Contains(body, "has not found its own host") || !strings.Contains(body, "labrat runs on <a") {
+		t.Error("settings does not show the chosen host")
+	}
+
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101")
+	if !strings.Contains(body, "labrat runs here</span>") {
+		t.Error("host page lacks the badge")
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101?tab=updates")
+	if !strings.Contains(body, `<input type="hidden" name="reboot" value="never">`) || strings.Contains(body, `<select name="reboot">`) {
+		t.Error("apply form on labrat's host offers a reboot")
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101?tab=snapshots")
+	if strings.Contains(body, "/rollback") {
+		t.Error("snapshots tab offers a rollback on labrat's host")
+	}
+	_, body = get(t, c, ts.URL+"/patch/all")
+	if !strings.Contains(body, "labrat's host: no reboot, no rollback") {
+		t.Error("patch preview lacks the labrat's host marker")
+	}
+
+	// A podman scan with labrat's own quadlet container.
+	id, err := st.StartScan(ctx, "qemu/101")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishScan(ctx, &store.ScanResult{Scan: store.Scan{ID: id, HostID: "qemu/101", Status: "ok", Platform: "debian"}}); err != nil {
+		t.Fatal(err)
+	}
+	img := "sha256:" + strings.Repeat("b", 64)
+	if err := st.PutImages(ctx, []store.ContainerImage{{ID: img, RepoTags: []string{"ghcr.io/mpreissner/labrat:0.1"}, Title: "labrat", Runtime: "podman"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutContainers(ctx, id, []store.Container{
+		{ID: "l1", Name: "labrat", ImageRef: "ghcr.io/mpreissner/labrat:0.1", ImageID: img, State: "running", Runtime: "podman",
+			SystemdUnit: "labrat.service", AutoUpdate: "registry", UpdateStatus: "outdated", UpdateClass: "off-the-shelf"},
+		{ID: "p1", Name: "cache", ImageRef: "redis:7", ImageID: img, State: "running", Runtime: "podman", UpdateStatus: "outdated", UpdateClass: "off-the-shelf"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101?tab=containers")
+	for _, want := range []string{"<th>Runtime</th>", "labrat.service", ">labrat</span>", "podman: updates not supported yet"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("containers tab lacks %q", want)
+		}
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101/containers/l1")
+	for _, want := range []string{">labrat</span>", "podman auto-update handles this", "managed by <code>labrat.service</code>"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("labrat container page lacks %q", want)
+		}
+	}
+	for _, bad := range []string{"containers-update", "containers-remove", "container-exclude"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("labrat container page offers %q", bad)
+		}
+	}
+}

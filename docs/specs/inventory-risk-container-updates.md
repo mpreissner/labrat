@@ -2,7 +2,7 @@
 
 Status: approved 2026-12-31; §1 exposure revised the same day from a 0–100
 scale to expected exploitable vulnerabilities. §2 revised 2027-01-01 after
-sampling the lab hosts (draft, awaiting approval). The owner's decisions on draft 1 are
+sampling the prod hosts (draft, awaiting approval). The owner's decisions on draft 1 are
 folded in:
 
 - Risk rolls up from the lowest level (package, venv, image) through
@@ -326,11 +326,11 @@ collector shows "not collected", not "none found".
 - On PVE nodes, guest disks (`/var/lib/vz`, `/var/lib/lxc`) are pruned, and
   `-xdev` keeps `/etc/pve` out.
 
-### Revision 2 (after sampling the lab, 2027-01-01)
+### Revision 2 (after sampling the prod cluster, 2027-01-01)
 
 Before the build, a read-only copy of the discovery logic was run on every
-reachable Linux guest and node in the lab (3 nodes, the LXCs and the VMs with
-a guest agent). What it found:
+reachable Linux guest and node of the prod cluster at node1 (3 nodes, the
+LXCs and the VMs with a guest agent). What it found:
 
 | Kind | Found | Notes |
 |---|---|---|
@@ -347,6 +347,11 @@ a guest agent). What it found:
 The first pass also counted thousands of fake packages inside Docker 29's
 containerd image store, so the prune list was wrong. Revision 2 changes §2
 as follows.
+
+**Ignored hosts.** Everything installed on a host tagged `labrat-ignore` or
+excluded in labrat is out of scope: no inventory stage runs there, and none
+of its software, warnings or exposure reach the node, the datacenter or the
+reviews.
 
 **Pruned paths.** Add `/var/lib/containerd`, `/var/lib/rancher`,
 `/var/lib/kubelet` and `/var/lib/incus`.

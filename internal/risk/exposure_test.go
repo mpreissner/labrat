@@ -17,7 +17,7 @@ func TestLeafValue(t *testing.T) {
 		{Finding{KEV: true, EPSS: 0.004}, 1}, // KEV beats EPSS
 		{Finding{CVSS: 9.8, EPSS: 0.004}, 0.004},
 		{Finding{CVSS: 3, EPSS: 0.6}, 0.6},
-		{Finding{CVSS: 9.8}, 0},                    // EPSS unknown adds nothing
+		{Finding{CVSS: 9.8}, 0},                   // EPSS unknown adds nothing
 		{Finding{EPSS: 0.3, Fixable: false}, 0.3}, // unfixed keeps its value
 	}
 	for _, c := range cases {

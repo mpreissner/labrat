@@ -40,14 +40,14 @@ func (v containerView) Removable() bool {
 	return v.Orphan != "" && !v.Running && !v.Self
 }
 
-func viewContainer(c store.Container, excluded bool) containerView {
+func viewContainer(c store.Container, excluded, self bool) containerView {
 	v := containerView{
 		Container: c,
 		Elig:      patch.ContainerEligibility(c, excluded),
 		Risk:      containers.AssessUpdate(c.ImageRef, c.Escape),
 		Orphan:    containers.OrphanReason(c.State, c.ComposeMissing),
 		Excluded:  excluded,
-		Self:      containers.IsSelf(c.ImageRef),
+		Self:      self,
 		Running:   c.State == "running" || c.State == "restarting" || c.State == "paused",
 	}
 	if v.Elig.OK {
@@ -73,7 +73,7 @@ func (s *Server) containerViews(ctx context.Context, hostID string, cs []store.C
 	}
 	out := make([]containerView, len(cs))
 	for i, c := range cs {
-		out[i] = viewContainer(c, excl[c.Name])
+		out[i] = viewContainer(c, excl[c.Name], s.Runner.IsSelfContainer(c))
 	}
 	return out, nil
 }

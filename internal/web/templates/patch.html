@@ -30,6 +30,7 @@
       {{template "band" .Band}} <span class="muted">{{.MaxRisk}}</span>
       {{if .Fixed}}<span class="muted small">{{.Fixed}} CVE fixes</span>{{end}}
       <span class="muted small{{if .Stale}} warnline{{end}}">scanned {{ago .ScannedAt}}{{if .Stale}} · older than the scan interval{{end}}</span>
+      {{if .Self}}<div class="warnline small">labrat's host: no reboot, no rollback</div>{{end}}
       {{with .ReviewJob}}<div class="warnline small">LLM review #{{.}} will be cancelled</div>{{end}}
       <details>
         <summary class="small">packages</summary>

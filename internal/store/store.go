@@ -173,6 +173,11 @@ var addedColumns = []struct{ table, column, decl string }{
 	{"containers", "tag_var", "TEXT NOT NULL DEFAULT ''"},
 	{"containers", "tag_key", "TEXT NOT NULL DEFAULT ''"}, // services with one key move together
 	{"containers", "tag_note", "TEXT NOT NULL DEFAULT ''"},
+	{"containers", "runtime", "TEXT NOT NULL DEFAULT 'docker'"}, // docker | podman
+	{"containers", "systemd_unit", "TEXT NOT NULL DEFAULT ''"},  // PODMAN_SYSTEMD_UNIT (quadlet)
+	{"containers", "auto_update", "TEXT NOT NULL DEFAULT ''"},   // io.containers.autoupdate
+	{"container_images", "runtime", "TEXT NOT NULL DEFAULT 'docker'"},
+	{"container_images", "title", "TEXT NOT NULL DEFAULT ''"}, // org.opencontainers.image.title
 }
 
 // addColumn adds a column to a table unless it is already there.

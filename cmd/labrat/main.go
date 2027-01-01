@@ -88,6 +88,7 @@ func run() error {
 	runner.Registry.TagCache = st
 	runner.ScanInterval = cfg.ScanInterval
 	runner.RefreshAllExposure(ctx)
+	runner.LoadSelf(ctx) // before Start, so recovered jobs obey the self guard
 	runner.Start(ctx, cfg.Workers)
 	go runner.Schedule(ctx, cfg.ScanInterval)
 

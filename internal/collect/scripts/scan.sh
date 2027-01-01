@@ -116,38 +116,53 @@ fi
 sec uidmap
 cat /proc/self/uid_map 2>/dev/null
 
-# Containers: docker only for now. Errors go on @@ERR lines.
-if command -v docker >/dev/null 2>&1; then
+# Containers, one block per runtime (docker, rootful podman). Each block
+# opens with @@RUNTIME; errors go on @@ERR lines. podman accepts docker's
+# inspect templates. A docker command that is podman's shim is skipped.
+ctr() {
+  rt=$1
   sec containers
-  if docker info >/dev/null 2>&1; then
-    ids=$(docker ps -aq --no-trunc 2>/dev/null)
-    if [ -n "$ids" ]; then
-      docker inspect --format "$(printf '{{.Id}}\t{{.Name}}\t{{.Config.Image}}\t{{.Image}}\t{{.State.Status}}\t{{index .Config.Labels "com.docker.compose.project"}}\t{{index .Config.Labels "com.docker.compose.service"}}\t{{.HostConfig.Privileged}}\t{{.HostConfig.PidMode}}\t{{.HostConfig.NetworkMode}}\t{{json .HostConfig.CapAdd}}\t{{range .Mounts}}{{.Source}} {{end}}\t{{index .Config.Labels "com.docker.compose.project.working_dir"}}\t{{index .Config.Labels "com.docker.compose.project.config_files"}}\t{{index .Config.Labels "labrat.update"}}')" $ids 2>/dev/null |
-      while IFS= read -r line; do
-        # Field 15: 1 if every compose file still exists, 0 if one is gone.
-        cf=$(printf '%s\n' "$line" | cut -f14)
-        ok=
-        case "$cf" in ''|'<no value>') ;; *)
-          ok=1; set -f; o=$IFS; IFS=,
-          for f in $cf; do [ -f "$f" ] || ok=0; done
-          IFS=$o; set +f ;;
-        esac
-        printf '%s\t%s\n' "$line" "$ok"
-      done
+  echo "@@RUNTIME $rt"
+  if ! $rt info >/dev/null 2>&1; then
+    if [ "$rt" = docker ]; then
+      echo "@@ERR docker is installed but its daemon is not reachable"
+    else
+      echo "@@ERR podman is installed but 'podman info' failed"
     fi
-    sec container_images
-    if [ -n "$ids" ]; then
-      imgs=$(docker inspect --format '{{.Image}}' $ids 2>/dev/null | sort -u)
-      # The image config is printed whole and read by labrat: with the
-      # containerd image store it is a map, and indexing a label it lacks
-      # makes docker drop the image's whole line.
-      [ -n "$imgs" ] && docker image inspect --format "$(printf '{{.Id}}\t{{json .RepoTags}}\t{{json .RepoDigests}}\t{{.Os}}/{{.Architecture}}\t{{.Created}}\t{{json .Config}}')" $imgs 2>/dev/null
-    fi
-  else
-    echo "@@ERR docker is installed but its daemon is not reachable"
+    return
   fi
-elif command -v podman >/dev/null 2>&1; then
-  sec containers
-  echo "@@ERR podman is not supported yet"
+  ids=$($rt ps -aq --no-trunc 2>/dev/null)
+  if [ -n "$ids" ]; then
+    $rt inspect --format "$(printf '{{.Id}}\t{{.Name}}\t{{.Config.Image}}\t{{.Image}}\t{{.State.Status}}\t{{index .Config.Labels "com.docker.compose.project"}}\t{{index .Config.Labels "com.docker.compose.service"}}\t{{.HostConfig.Privileged}}\t{{.HostConfig.PidMode}}\t{{.HostConfig.NetworkMode}}\t{{json .HostConfig.CapAdd}}\t{{range .Mounts}}{{.Source}} {{end}}\t{{index .Config.Labels "com.docker.compose.project.working_dir"}}\t{{index .Config.Labels "com.docker.compose.project.config_files"}}\t{{index .Config.Labels "labrat.update"}}\t{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}\t{{index .Config.Labels "io.containers.autoupdate"}}')" $ids 2>/dev/null |
+    while IFS= read -r line; do
+      # Appended field: 1 if every compose file still exists, 0 if one is gone.
+      cf=$(printf '%s\n' "$line" | cut -f14)
+      ok=
+      case "$cf" in ''|'<no value>') ;; *)
+        ok=1; set -f; o=$IFS; IFS=,
+        for f in $cf; do [ -f "$f" ] || ok=0; done
+        IFS=$o; set +f ;;
+      esac
+      printf '%s\t%s\n' "$line" "$ok"
+    done
+  fi
+  sec container_images
+  echo "@@RUNTIME $rt"
+  if [ -n "$ids" ]; then
+    imgs=$($rt inspect --format '{{.Image}}' $ids 2>/dev/null | sort -u)
+    # The image config is printed whole and read by labrat: with the
+    # containerd image store it is a map, and indexing a label it lacks
+    # makes docker drop the image's whole line.
+    [ -n "$imgs" ] && $rt image inspect --format "$(printf '{{.Id}}\t{{json .RepoTags}}\t{{json .RepoDigests}}\t{{.Os}}/{{.Architecture}}\t{{.Created}}\t{{json .Config}}')" $imgs 2>/dev/null
+  fi
+}
+if command -v docker >/dev/null 2>&1; then
+  case $(docker --version 2>/dev/null) in
+    *[Pp]odman*) ;;
+    *) ctr docker ;;
+  esac
+fi
+if command -v podman >/dev/null 2>&1; then
+  ctr podman
 fi
 sec end

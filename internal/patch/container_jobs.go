@@ -23,7 +23,7 @@ const (
 
 // IsContainerKind reports whether a job kind changes a host's containers.
 func IsContainerKind(kind string) bool {
-	return kind == KindContainerUpdate || kind == KindContainerRollback || kind == KindContainerRemove || kind == KindContainerBump
+	return kind == KindContainerUpdate || kind == KindContainerRollback || kind == KindContainerRemove || kind == KindContainerBump || kind == KindContainerAdopt
 }
 
 // ContainerChange is one container in a container job, frozen at enqueue

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"html/template"
 	"sort"
 
 	"github.com/mpreissner/labrat/internal/risk"
@@ -17,6 +18,8 @@ type hostExposure struct {
 	Privileged bool       // a privileged LXC
 	Adds       risk.Value // what it adds to its node: more than Value for a privileged LXC
 	Reasons    []string   // the host's own reasons, worst first
+	Why        string     // one line: why the host has its band
+	Spark      template.HTML
 }
 
 type nodeExposure struct {
@@ -53,7 +56,7 @@ type exposureSource struct {
 func scanExposureOf(h *store.Host) hostExposure {
 	sc := h.Scan
 	e := risk.ParseExposure(sc.Exposure)
-	x := hostExposure{ID: h.ID, Name: h.Name, Value: risk.Value{Expected: sc.ExposureValue, KEV: e.KEV()}, Privileged: sc.Privileged, Reasons: e.Reasons}
+	x := hostExposure{ID: h.ID, Name: h.Name, Value: risk.Value{Expected: sc.ExposureValue, KEV: e.KEV()}, Privileged: sc.Privileged, Reasons: e.Reasons, Why: e.Why}
 	x.Band = x.Value.Band()
 	x.Adds = risk.GuestValue(risk.GuestInput{Value: x.Value, PrivilegedLXC: x.Privileged})
 	return x

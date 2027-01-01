@@ -4,7 +4,7 @@
   <h1><svg class="ic"><use href="/static/icons.svg#{{$h.Kind}}"/></svg> {{$h.Name}} <span class="muted small">{{$h.ID}}{{with $h.Node}}{{if ne . $h.Name}} · {{.}}{{end}}{{end}}</span>{{if .SelfHost}} <span class="badge b-medium" title="{{.SelfLimits}}">labrat runs here</span>{{end}}</h1>
   <div class="actions">
     {{if .LLM}}{{if $s}}<form method="post" action="/hosts/{{$h.ID}}/review" class="inline"><button {{if or .Busy .Reviewing}}disabled{{end}}>LLM review</button></form>{{end}}{{end}}
-    {{if eq $h.Kind "node"}}{{if .Guests}}
+    {{if eq $h.Kind "node"}}{{if .Guests.Rows}}
     <button class="danger" hx-get="/patch/security?node={{$h.Name}}" hx-target="#patchdialog" hx-swap="innerHTML">Security patches</button>
     <button hx-get="/patch/all?node={{$h.Name}}" hx-target="#patchdialog" hx-swap="innerHTML">All patches</button>
     {{end}}{{end}}
@@ -20,6 +20,18 @@
 {{template "tabs" .}}
 
 {{if eq .Tab "summary"}}
+{{template "kpis" .KPIs}}
+{{if .Chart}}<div class="dash">
+{{template "chartcard" .Chart}}
+<section class="card span2">
+  <header class="card-head"><h2>Band changes</h2><a href="?tab=tasks">Tasks →</a></header>
+  {{if .Changes}}<ol class="rows">{{range .Changes}}<li>
+    <span class="muted small">{{.Day}}</span> {{template "band" .From}} → {{template "band" .To}} <span class="{{if .Better}}t-better{{else}}t-worse{{end}}">{{if .Better}}▼ better{{else}}▲ worse{{end}}</span>
+    {{with .Job}}<div class="muted small">after <a href="/jobs/{{.ID}}">{{.Kind}} #{{.ID}}</a></div>{{else}}<div class="muted small">no patch job that day: new findings or data</div>{{end}}
+  </li>{{end}}</ol>
+  {{else}}<p class="empty">The band has not changed in the last {{.Chart.Days}} days.</p>{{end}}
+</section>
+</div>{{end}}
 <dl class="facts">
   <div><dt>Kind</dt><dd>{{$h.Kind}}{{if $h.VMID}} {{$h.VMID}}{{end}}</dd></div>
   <div><dt>Node</dt><dd>{{$h.Node}}</dd></div>
@@ -28,14 +40,15 @@
   <div><dt>Tags</dt><dd>{{or (join $h.TagList ", ") "—"}}</dd></div>
   <div><dt>Scope</dt><dd>{{if $h.InScope}}in scope{{else if not $h.Present}}gone from Proxmox{{else if $h.Excluded}}excluded{{else}}tagged labrat-ignore{{end}}</dd></div>
   {{with $s}}
-  <div><dt>Packages</dt><dd>{{.PackageCount}}</dd></div>
-  <div><dt>Security exposure</dt><dd>{{template "band" (or .ExposureBand "none")}} ≈{{xp .ExposureValue}} likely exploitable</dd></div>
+  <div><dt>Packages</dt><dd>{{.PackageCount}} <span class="muted small">all checked against OSV</span></dd></div>
+  <div><dt>Security exposure</dt><dd>{{template "band" (or .ExposureBand "none")}} ≈{{xp .ExposureValue}} likely exploitable{{with $.Trend}} {{template "trend" .Score}}{{end}}{{with $.HX}}{{with .Why}}<div class="muted small">{{.}}</div>{{end}}{{end}}</dd></div>
   <div><dt>Update risk</dt><dd>{{template "band" .RiskBand}} {{.RiskScore}}/100</dd></div>
   {{if .Privileged}}<div><dt>Container mode</dt><dd><span class="badge b-high">privileged LXC</span></dd></div>{{end}}
   <div><dt>Reboot pending</dt><dd>{{if .RebootRequired}}yes{{else}}no{{end}}</dd></div>
   <div><dt>Scanned</dt><dd>{{ts .FinishedAt}}</dd></div>
   {{end}}
 </dl>
+{{if $h.InScope}}{{with .D.CSum.Adoptable}}<div class="flash">{{.}} container{{if ne . 1}}s{{end}} started with <code>docker run</code> can be brought under compose so labrat can update {{if ne . 1}}them{{else}}it{{end}}. <a href="?tab=containers">See containers</a></div>{{end}}{{end}}
 {{with .D.LastError}}<div class="flash err">Last scan failed {{ago .FinishedAt}}: {{.Error}}</div>{{end}}
 {{with $s}}
   {{if eq .Status "unsupported"}}<div class="flash warn">{{.Error}} Exclude this host to hide it from the dashboard.</div>{{end}}
@@ -44,8 +57,9 @@
 {{end}}
 {{with .HX}}{{if or .Expected .Total}}
 <section class="card exposure">
-  <h2>Security exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable · what an attacker could use today; update risk is what patching could break</span></h2>
+  <h2>Security exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable · what an attacker could use today; update risk is what patching could break</span>{{with $.Trend}}{{template "trend" .Score}}{{end}}</h2>
   <div class="cols">
+  <div>
   <table class="grid compact">
     <thead><tr><th>Source</th><th>Findings</th><th>Fixable</th><th>Unfixed</th><th>KEV</th><th>Likely exploitable</th></tr></thead>
     <tbody>
@@ -54,6 +68,8 @@
       <tr><td data-l="Source">Software outside the package manager</td><td data-l="Findings">{{.Software.Total}}</td><td data-l="Fixable">{{.Software.Fixable}}</td><td data-l="Unfixed">{{.Software.Unfixed}}</td><td data-l="KEV">{{.Software.KEV}}</td><td data-l="Likely exploitable">{{if .Software.Expected}}≈{{xp .Software.Expected}}{{else}}—{{end}}</td></tr>
     </tbody>
   </table>
+  {{with .Inert}}<p class="muted small">{{.}} inert finding{{if ne . 1}}s{{end}} (kernel headers, or a kernel in a container that boots none of its own) are listed but not counted.</p>{{end}}
+  </div>
   {{with .Reasons}}<div><h3>Why</h3><ul class="reasons">{{range .}}<li>{{.}}</li>{{end}}</ul></div>{{end}}
   </div>
 </section>
@@ -65,26 +81,19 @@
   <table class="grid compact">
     <thead><tr><th>Host</th><th>Exposure</th><th>Adds to node</th><th>Top reason</th></tr></thead>
     <tbody>
-    {{with .Own}}<tr><td data-l="Host"><b>{{.Name}}</b> <span class="muted small">node</span></td><td data-l="Exposure">{{template "band" .Band}} ≈{{.Value}}</td><td data-l="Adds to node">{{if .Value.Expected}}≈{{.Value}}{{else}}—{{end}}</td><td data-l="Top reason" class="wrap small">{{with .Reasons}}{{index . 0}}{{end}}</td></tr>{{end}}
+    {{with .Own}}<tr><td data-l="Host"><b>{{.Name}}</b> <span class="muted small">node</span></td><td data-l="Exposure">{{template "band" .Band}} ≈{{.Value}}</td><td data-l="Adds to node">{{if .Value.Expected}}≈{{.Value}}{{else}}—{{end}}</td><td data-l="Top reason" class="wrap small">{{if .Why}}{{.Why}}{{else}}{{with .Reasons}}{{index . 0}}{{end}}{{end}}</td></tr>{{end}}
     {{range .Guests}}<tr>
       <td data-l="Host"><a href="{{hostURL .ID}}">{{.Name}}</a>{{if .Privileged}} <span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}</td>
       <td data-l="Exposure">{{template "band" .Band}} ≈{{.Value}}</td>
       <td data-l="Adds to node">{{if .Adds.Expected}}≈{{.Adds}}{{if .Privileged}} <span class="muted small">(×1.5 privileged)</span>{{end}}{{else}}—{{end}}</td>
-      <td data-l="Top reason" class="wrap small">{{with .Reasons}}{{index . 0}}{{end}}</td>
+      <td data-l="Top reason" class="wrap small">{{if .Why}}{{.Why}}{{else}}{{with .Reasons}}{{index . 0}}{{end}}{{end}}</td>
     </tr>{{end}}
     </tbody>
   </table>
   <p class="muted small">The node adds up its own exposure and every guest's: a guest that escapes lands on the node. A privileged LXC counts 1.5 times, since root inside is root on the node. Each value is the sum of every finding's chance of exploitation (EPSS), with known-exploited (KEV) findings counted as 1.</p>
 </section>
 {{end}}
-<section class="tiles">
-  <div class="tile"><b>{{len .Guests}}</b><span>guests</span></div>
-  <div class="tile"><b>{{.Roll.Updates}}</b><span>pending updates</span></div>
-  <div class="tile {{if .Roll.KEV}}hot{{end}}"><b>{{.Roll.KEV}}</b><span>known exploited</span></div>
-  <div class="tile"><b>{{.Roll.Reboot}}</b><span>need reboot</span></div>
-  <div class="tile {{if .Roll.Failed}}warm{{end}}"><b>{{.Roll.Failed}}</b><span>failed services</span></div>
-  <div class="tile"><b>{{.Roll.Unscanned}}</b><span>not scanned</span></div>
-</section>
+{{template "kpis" .NodeKPIs}}
 {{end}}
 {{with .D.Review}}
 <section class="card review">
@@ -144,11 +153,12 @@
 {{template "updatestable" .}}
 
 {{else if eq .Tab "vulns"}}
+{{if or .Inert .ShowInert}}<div class="chips"><a href="?tab=vulns{{if not .ShowInert}}&amp;inert=1{{end}}" class="chip{{if .ShowInert}} on{{end}}" title="kernel headers, and kernels in a container that boots none of its own: listed, but they count for nothing">{{if .ShowInert}}hide {{.Inert}} inert{{else}}show {{.Inert}} inert{{end}}</a></div>{{end}}
 {{template "vulnstable" .D.Vulns}}
 
 {{else if eq .Tab "containers"}}
 {{$cs := .D.CSum}}
-{{if and $h.InScope (or $cs.Eligible $cs.Skipped $cs.Removable $cs.Patchable)}}
+{{if and $h.InScope (or $cs.Eligible $cs.Skipped $cs.Removable $cs.Patchable $cs.Adoptable)}}
 <section class="card">
   <h2>Container updates</h2>
   {{if $cs.Eligible}}
@@ -174,6 +184,7 @@
     <button class="danger" {{if .Busy}}disabled{{end}}>Bump {{$cs.Patchable}} to the newest patch</button>
   </form>
   {{end}}
+  {{with $cs.Adoptable}}<p>{{.}} container{{if ne . 1}}s were{{else}} was{{end}} started with <code>docker run</code> and can be brought under compose, so labrat can update {{if ne . 1}}them{{else}}it{{end}}. Convert each from its page.</p>{{end}}
   {{with $cs.Skipped}}<p class="muted small">Left out of the bulk update: {{join . "; "}}. Update {{if eq (len .) 1}}it{{else}}them{{end}} from the container's page.</p>{{end}}
   {{if $cs.Removable}}
   <form id="rmleft" method="post" action="/hosts/{{$h.ID}}/containers-remove" class="stack" hx-confirm="Remove the selected leftover containers from {{$h.Name}}? Their volumes are kept.">

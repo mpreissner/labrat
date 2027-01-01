@@ -312,9 +312,11 @@ const (
 
 // vulnRollup groups the vulns of every in-scope host's latest scan, OS
 // packages and container images, by vuln: known exploited first, then by
-// CVSS. src limits it to one source. It returns at most maxRollup rows and
-// the number it left out.
-func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string) ([]*rollVuln, int, error) {
+// CVSS. src limits it to one source. Findings that cannot run where they
+// are (risk.Inert) are left out unless showInert. It returns the rows and
+// the inert findings it hid; filterVulns trims it to maxRollup rows.
+func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string, showInert bool) ([]*rollVuln, int, error) {
+	hidden := 0
 	byID := map[string]*rollVuln{}
 	get := func(v store.Vuln) *rollVuln {
 		rv, ok := byID[v.ID]
@@ -340,6 +342,10 @@ func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string
 				return nil, 0, err
 			}
 			for _, v := range vs {
+				if !showInert && risk.InertAll(v.Packages, h.Kind == "lxc") != "" {
+					hidden++
+					continue
+				}
 				rv := get(*v)
 				rv.OS = true
 				if len(rv.CVEs) == 0 {
@@ -347,7 +353,7 @@ func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string
 				}
 				rv.KEV = rv.KEV || v.KEV
 				rv.CVSSScore, rv.EPSS = max(rv.CVSSScore, v.CVSSScore), max(rv.EPSS, v.EPSS)
-				fixed := v.Status == "fixed"
+				fixed := v.Status == store.VulnFixed
 				rv.Hosts = append(rv.Hosts, rollHost{ID: h.ID, Name: h.Name, Href: "/hosts/" + h.ID + "?tab=vulns", Fixed: fixed})
 				if fixed {
 					rv.Fixed++
@@ -371,6 +377,10 @@ func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string
 			}
 			seen := map[string]int{} // vuln -> its index in rv.Hosts for this container
 			for _, iv := range ivs {
+				if !showInert && risk.Inert(iv.Pkg, true) != "" {
+					hidden++
+					continue
+				}
 				rv := get(store.Vuln{ID: iv.VulnID, Summary: iv.Title, CVSSScore: iv.CVSSScore, Severity: iv.Severity, URL: iv.URL, KEV: iv.KEV, EPSS: iv.EPSS})
 				rv.InImage = true
 				rv.KEV = rv.KEV || iv.KEV
@@ -418,12 +428,7 @@ func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string
 		}
 		return a.ID < b.ID
 	})
-	more := 0
-	if len(out) > maxRollup {
-		more = len(out) - maxRollup
-		out = out[:maxRollup]
-	}
-	return out, more, nil
+	return out, hidden, nil
 }
 
 func contains(xs []string, x string) bool {
@@ -433,4 +438,20 @@ func contains(xs []string, x string) bool {
 		}
 	}
 	return false
+}
+
+// containerCount counts the containers of the in-scope, scanned hosts.
+func (s *Server) containerCount(ctx context.Context, hosts []*store.Host) (int, error) {
+	n := 0
+	for _, h := range hosts {
+		if !h.InScope() || h.Scan == nil {
+			continue
+		}
+		cs, err := s.Store.Containers(ctx, h.Scan.ID)
+		if err != nil {
+			return 0, err
+		}
+		n += len(cs)
+	}
+	return n, nil
 }

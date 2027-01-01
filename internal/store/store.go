@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS update_vulns (
   scan_id INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
   package TEXT NOT NULL,
   vuln_id TEXT NOT NULL,
-  status TEXT NOT NULL,          -- fixed | open
+  status TEXT NOT NULL,          -- fixed | open | unoffered
   PRIMARY KEY (scan_id, package, vuln_id)
 );
 CREATE TABLE IF NOT EXISTS vulns (
@@ -132,7 +132,7 @@ func Open(path string) (*Store, error) {
 	// One connection serialises writers and avoids SQLITE_BUSY entirely; the
 	// workload is tiny. Never nest queries while holding rows open.
 	db.SetMaxOpenConns(1)
-	if _, err := db.Exec(schema + containerSchema + evalSchema); err != nil {
+	if _, err := db.Exec(schema + containerSchema + evalSchema + historySchema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
@@ -142,7 +142,12 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("migrate %s.%s: %w", c.table, c.column, err)
 		}
 	}
-	return &Store{db: db}, nil
+	s := &Store{db: db}
+	if err := s.backfillHostDaily(context.Background()); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate host_daily: %w", err)
+	}
+	return s, nil
 }
 
 // addedColumns are columns added to tables after their first release. The
@@ -173,9 +178,13 @@ var addedColumns = []struct{ table, column, decl string }{
 	{"containers", "tag_var", "TEXT NOT NULL DEFAULT ''"},
 	{"containers", "tag_key", "TEXT NOT NULL DEFAULT ''"}, // services with one key move together
 	{"containers", "tag_note", "TEXT NOT NULL DEFAULT ''"},
+	{"update_vulns", "version", "TEXT NOT NULL DEFAULT ''"},     // installed version of the package
+	{"update_vulns", "fix", "TEXT NOT NULL DEFAULT ''"},         // version that fixes it, when known
+	{"vulns", "fixes", "TEXT NOT NULL DEFAULT ''"},              // JSON {"eco/name": fixed version}; '' = not yet read
 	{"containers", "runtime", "TEXT NOT NULL DEFAULT 'docker'"}, // docker | podman
 	{"containers", "systemd_unit", "TEXT NOT NULL DEFAULT ''"},  // PODMAN_SYSTEMD_UNIT (quadlet)
 	{"containers", "auto_update", "TEXT NOT NULL DEFAULT ''"},   // io.containers.autoupdate
+	{"containers", "owner", "TEXT NOT NULL DEFAULT ''"},         // orchestrator labels: home-assistant, swarm, …
 	{"container_images", "runtime", "TEXT NOT NULL DEFAULT 'docker'"},
 	{"container_images", "title", "TEXT NOT NULL DEFAULT ''"}, // org.opencontainers.image.title
 }
@@ -490,11 +499,23 @@ type Update struct {
 	Open  []string `json:"open_vulns,omitempty"`
 }
 
+// UpdateVuln links a package to a vulnerability found in it. Status is
+// "fixed" (a pending update fixes it), "open" (no fix known) or "unoffered"
+// (a fixed version exists, but no update to it is offered to this host).
 type UpdateVuln struct {
 	Package string
 	VulnID  string
 	Status  string
+	Version string // installed
+	Fix     string // the fixing version, when known
 }
+
+// Vuln link statuses.
+const (
+	VulnFixed     = "fixed"
+	VulnOpen      = "open"
+	VulnUnoffered = "unoffered"
+)
 
 // FinishScan stores scan results and points the host at this scan.
 func (s *Store) FinishScan(ctx context.Context, r *ScanResult) error {
@@ -522,7 +543,7 @@ func (s *Store) FinishScan(ctx context.Context, r *ScanResult) error {
 		}
 	}
 	for _, v := range r.Vulns {
-		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO update_vulns(scan_id,package,vuln_id,status) VALUES(?,?,?,?)`, sc.ID, v.Package, v.VulnID, v.Status); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO update_vulns(scan_id,package,vuln_id,status,version,fix) VALUES(?,?,?,?,?,?)`, sc.ID, v.Package, v.VulnID, v.Status, v.Version, v.Fix); err != nil {
 			return err
 		}
 	}
@@ -751,7 +772,7 @@ func (s *Store) PatchSet(ctx context.Context, scanID int64, set string) ([]Updat
 }
 
 func (s *Store) updateVulns(ctx context.Context, scanID int64) (map[string][]UpdateVuln, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT package,vuln_id,status FROM update_vulns WHERE scan_id=? ORDER BY vuln_id`, scanID)
+	rows, err := s.db.QueryContext(ctx, `SELECT package,vuln_id,status,version,fix FROM update_vulns WHERE scan_id=? ORDER BY vuln_id`, scanID)
 	if err != nil {
 		return nil, err
 	}
@@ -759,7 +780,7 @@ func (s *Store) updateVulns(ctx context.Context, scanID int64) (map[string][]Upd
 	out := map[string][]UpdateVuln{}
 	for rows.Next() {
 		var v UpdateVuln
-		if err := rows.Scan(&v.Package, &v.VulnID, &v.Status); err != nil {
+		if err := rows.Scan(&v.Package, &v.VulnID, &v.Status, &v.Version, &v.Fix); err != nil {
 			return nil, err
 		}
 		out[v.Package] = append(out[v.Package], v)
@@ -778,25 +799,44 @@ type Vuln struct {
 	Severity   string   `json:"severity"`
 	URL        string   `json:"url"`
 	FetchedAt  int64    `json:"-"`
+	// Fixes maps "ecosystem/package" to the version that fixes it, from the
+	// advisory's affected ranges.
+	Fixes map[string]string `json:"-"`
 	// enrichment (on read)
 	KEV      bool     `json:"kev"`
 	EPSS     float64  `json:"epss"`
 	Packages []string `json:"packages,omitempty"`
 	Status   string   `json:"status,omitempty"`
+	Version  string   `json:"version,omitempty"` // installed version of the first package
+	Fix      string   `json:"fix,omitempty"`     // fixing version, when known
+	Inert    string   `json:"inert,omitempty"`   // why it cannot run here (set by the caller)
+}
+
+// Ref is the identifier to show: the first CVE when there is one.
+func (v *Vuln) Ref() string {
+	if len(v.CVEs) > 0 {
+		return v.CVEs[0]
+	}
+	return v.ID
 }
 
 func (s *Store) PutVuln(ctx context.Context, v *Vuln) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO vulns(id,cves,summary,cvss_vector,cvss_score,severity,url,fetched_at) VALUES(?,?,?,?,?,?,?,?)
+	fixes := "" // not read from an advisory: VulnFresh treats it as stale
+	if v.Fixes != nil {
+		fixes = mustJSON(v.Fixes)
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO vulns(id,cves,summary,cvss_vector,cvss_score,severity,url,fixes,fetched_at) VALUES(?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET cves=excluded.cves,summary=excluded.summary,cvss_vector=excluded.cvss_vector,cvss_score=excluded.cvss_score,
-		severity=excluded.severity,url=excluded.url,fetched_at=excluded.fetched_at`,
-		v.ID, mustJSON(nonNil(v.CVEs)), v.Summary, v.CVSSVector, v.CVSSScore, v.Severity, v.URL, now())
+		severity=excluded.severity,url=excluded.url,fixes=excluded.fixes,fetched_at=excluded.fetched_at`,
+		v.ID, mustJSON(nonNil(v.CVEs)), v.Summary, v.CVSSVector, v.CVSSScore, v.Severity, v.URL, fixes, now())
 	return err
 }
 
-// VulnFresh returns a cached vuln if it was fetched within maxAge.
+// VulnFresh returns a cached vuln if it was fetched within maxAge. A row
+// stored before fixed versions were kept is stale.
 func (s *Store) VulnFresh(ctx context.Context, id string, maxAge time.Duration) (*Vuln, bool) {
 	v, err := s.vuln(ctx, id)
-	if err != nil || time.Since(time.Unix(v.FetchedAt, 0)) > maxAge {
+	if err != nil || v.Fixes == nil || time.Since(time.Unix(v.FetchedAt, 0)) > maxAge {
 		return nil, false
 	}
 	return v, true
@@ -804,13 +844,17 @@ func (s *Store) VulnFresh(ctx context.Context, id string, maxAge time.Duration) 
 
 func (s *Store) vuln(ctx context.Context, id string) (*Vuln, error) {
 	var v Vuln
-	var cves string
-	err := s.db.QueryRowContext(ctx, `SELECT id,cves,summary,cvss_vector,cvss_score,severity,url,fetched_at FROM vulns WHERE id=?`, id).Scan(
-		&v.ID, &cves, &v.Summary, &v.CVSSVector, &v.CVSSScore, &v.Severity, &v.URL, &v.FetchedAt)
+	var cves, fixes string
+	err := s.db.QueryRowContext(ctx, `SELECT id,cves,summary,cvss_vector,cvss_score,severity,url,fixes,fetched_at FROM vulns WHERE id=?`, id).Scan(
+		&v.ID, &cves, &v.Summary, &v.CVSSVector, &v.CVSSScore, &v.Severity, &v.URL, &fixes, &v.FetchedAt)
 	if err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(cves), &v.CVEs)
+	if fixes != "" {
+		v.Fixes = map[string]string{}
+		_ = json.Unmarshal([]byte(fixes), &v.Fixes)
+	}
 	return &v, nil
 }
 
@@ -830,12 +874,13 @@ func (s *Store) ScanVulns(ctx context.Context, scanID int64) ([]*Vuln, error) {
 				if err != nil {
 					v = &Vuln{ID: l.VulnID}
 				}
-				v.Status = l.Status
+				v.Status, v.Version, v.Fix = l.Status, l.Version, l.Fix
 				byID[l.VulnID] = v
 				order = append(order, l.VulnID)
 			}
-			if l.Status == "fixed" {
-				v.Status = "fixed"
+			// fixed beats unoffered beats open
+			if rank(l.Status) > rank(v.Status) {
+				v.Status, v.Version, v.Fix = l.Status, l.Version, l.Fix
 			}
 			v.Packages = append(v.Packages, pkg)
 		}
@@ -858,6 +903,16 @@ func (s *Store) ScanVulns(ctx context.Context, scanID int64) ([]*Vuln, error) {
 		out = append(out, v)
 	}
 	return out, nil
+}
+
+func rank(status string) int {
+	switch status {
+	case VulnFixed:
+		return 2
+	case VulnUnoffered:
+		return 1
+	}
+	return 0
 }
 
 func (s *Store) ReplaceKEV(ctx context.Context, entries [][4]string) error {

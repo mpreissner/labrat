@@ -1,0 +1,45 @@
+[
+    {
+        "Id": "sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c",
+        "RepoTags": [
+            "debian:bookworm-slim"
+        ],
+        "RepoDigests": [
+            "debian@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c"
+        ],
+        "Comment": "debuerreotype 0.18",
+        "Created": "2026-12-18T00:00:00Z",
+        "Config": {
+            "Env": [
+                "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            ],
+            "Cmd": [
+                "bash"
+            ]
+        },
+        "Architecture": "amd64",
+        "Os": "linux",
+        "Size": 113558553,
+        "RootFS": {
+            "Type": "layers",
+            "Layers": [
+                "sha256:ec942b7e34ffedd8bc90eaa194d0b91defc1448e9ba4e797e025c7fcb0bbc7c2"
+            ]
+        },
+        "Metadata": {
+            "LastTagTime": "2026-12-26T22:56:58.041053445Z"
+        },
+        "Descriptor": {
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "digest": "sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c",
+            "size": 5651
+        },
+        "Identity": {
+            "Pull": [
+                {
+                    "Repository": "docker.io/library/debian"
+                }
+            ]
+        }
+    }
+]

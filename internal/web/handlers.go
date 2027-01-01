@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,22 +23,7 @@ import (
 )
 
 var funcs = template.FuncMap{
-	"ago": func(ts int64) string {
-		if ts == 0 {
-			return "never"
-		}
-		d := time.Since(time.Unix(ts, 0))
-		switch {
-		case d < time.Minute:
-			return "just now"
-		case d < time.Hour:
-			return fmt.Sprintf("%dm ago", int(d.Minutes()))
-		case d < 48*time.Hour:
-			return fmt.Sprintf("%dh ago", int(d.Hours()))
-		default:
-			return fmt.Sprintf("%dd ago", int(d.Hours()/24))
-		}
-	},
+	"ago": ago,
 	"ts": func(ts int64) string {
 		if ts == 0 {
 			return "—"
@@ -72,18 +59,11 @@ var funcs = template.FuncMap{
 		}
 		return "unknown"
 	},
-	"sev": func(score float64) string {
-		switch {
-		case score >= 9:
-			return "critical"
-		case score >= 7:
-			return "high"
-		case score >= 4:
-			return "medium"
-		case score > 0:
-			return "low"
-		}
-		return "none"
+	"sev":  sevOf,
+	"list": func(xs ...string) []string { return xs },
+	// th builds a sortable column header for the sorth template; q may be nil.
+	"th": func(q *query, key, label string, num bool) map[string]any {
+		return map[string]any{"Q": q, "Key": key, "Label": label, "Num": num}
 	},
 	"hostURL": func(id string) string { return "/hosts/" + id },
 	// xp formats an expected count of exploitable vulnerabilities.
@@ -103,6 +83,23 @@ func hostIDFromPath(r *http.Request) (string, error) {
 		return "", store.ErrNotFound
 	}
 	return kind + "/" + name, nil
+}
+
+func ago(ts int64) string {
+	if ts == 0 {
+		return "never"
+	}
+	d := time.Since(time.Unix(ts, 0))
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	}
 }
 
 // ---- dashboard ----
@@ -172,32 +169,68 @@ var jobStatuses = []string{"running", "queued", "ok", "degraded", "failed", "rol
 // on the Tasks tab.
 func (s *Server) datacenter(w http.ResponseWriter, r *http.Request, hosts, scoped, other []*store.Host, t totals) {
 	ctx := r.Context()
-	tabs := []tab{{"summary", "Summary", 0}, {"hosts", "Hosts", len(scoped)}, {"vulns", "Vulnerabilities", 0}, {"tasks", "Tasks", 0}}
+	tabs := []tab{{"summary", "Dashboard", 0}, {"hosts", "Hosts", len(scoped)}, {"vulns", "Vulnerabilities", 0}, {"containers", "Containers", 0}, {"tasks", "Tasks", 0}}
 	sel := pickTab(r, tabs)
 	var openJob int64
-	if strings.HasPrefix(r.URL.Path, "/jobs") {
+	if strings.HasPrefix(r.URL.Path, "/jobs/") {
 		sel = "tasks"
 		openJob, _ = strconv.ParseInt(r.PathValue("id"), 10, 64)
 	}
+	q := newQuery(r, sel)
 	data := map[string]any{
-		"Title": "Datacenter", "Tabs": tabs, "Tab": sel, "Hosts": scoped, "Other": other, "T": t,
-		"PVE": s.PVE != nil, "OpenJob": openJob,
+		"Title": "Datacenter", "Tabs": tabs, "Tab": sel, "Other": other, "T": t,
+		"PVE": s.PVE != nil, "OpenJob": openJob, "Q": q,
+		// absolute links: the same tabs show on / and on /jobs/{id}, where a
+		// bare ?tab= would stay on the job.
+		"TabHrefs":  map[string]string{"summary": "/", "hosts": "/?tab=hosts", "vulns": "/?tab=vulns", "containers": "/?tab=containers", "tasks": "/?tab=tasks"},
+		"HostCount": len(scoped),
+	}
+	if n, err := s.containerCount(ctx, scoped); err == nil && n > 0 {
+		tabs[3].Count = n
 	}
 	switch sel {
+	case "hosts":
+		sec, _ := s.Store.SecurityPending(ctx, hostIDs(scoped))
+		data["Hosts"] = hostsTable{Rows: filterHosts(withSecurity(hostItems(scoped), sec), q, time.Now()), Q: q}
+		data["HostFilters"] = hostFilters
 	case "summary":
-		data["Active"], data["Waiting"] = s.activeJobs(ctx), s.Runner.Waiting()
-		data["X"] = exposureRollup(hosts)
+		active, recent := s.activity(ctx)
+		data["Active"], data["Recent"], data["Waiting"] = active, recent, s.Runner.Waiting()
+		x := exposureRollup(hosts)
+		for i := range x.Top {
+			if tr := s.historyTrends(ctx, []string{x.Top[i].ID}); tr != nil {
+				x.Top[i].Spark = tr.Score.Spark
+			}
+		}
+		ids := hostIDs(scoped)
+		tr := s.historyTrends(ctx, ids)
+		sec, _ := s.Store.SecurityPending(ctx, ids)
+		jobs, _ := s.Store.Jobs(ctx, "", 500)
+		data["X"], data["Shares"] = x, shares(x)
+		data["KPIs"] = dcKPIs(t, x, tr, sec, scoped, time.Now())
+		data["Chart"] = s.chart(ctx, ids, jobs, chartRange(r.URL.Query().Get("range")), "/")
+		data["ScoringBanner"] = s.scoringBanner(ctx)
 	case "vulns":
 		src := r.URL.Query().Get("src")
 		if src != srcOS && src != srcContainer {
 			src = ""
 		}
-		roll, more, err := s.vulnRollup(ctx, hosts, src)
+		showInert := r.URL.Query().Get("inert") == "1"
+		roll, inert, err := s.vulnRollup(ctx, hosts, src, showInert)
 		if err != nil {
 			s.fail(w, r, err)
 			return
 		}
-		data["Roll"], data["RollMore"], data["Src"] = roll, more, src
+		roll, more := filterVulns(roll, q)
+		data["Roll"], data["RollMore"], data["Src"], data["Inert"], data["ShowInert"] = roll, more, src, inert, showInert
+		data["Sevs"] = []string{"critical", "high", "medium", "low"}
+	case "containers":
+		items, err := s.containerItems(ctx, hosts)
+		if err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		data["Containers"], data["ContainerTotal"] = filterContainers(items, q), len(items)
 	case "tasks":
 		data["Title"] = "Tasks"
 		jobs, err := s.Store.Jobs(ctx, "", 200)
@@ -234,7 +267,8 @@ func (s *Server) activeJobs(ctx context.Context) []*store.Job {
 }
 
 func (s *Server) activeFragment(w http.ResponseWriter, r *http.Request) {
-	s.fragment(w, http.StatusOK, "ws_datacenter.html", "active", map[string]any{"Active": s.activeJobs(r.Context()), "Waiting": s.Runner.Waiting()})
+	active, recent := s.activity(r.Context())
+	s.fragment(w, http.StatusOK, "ws_datacenter.html", "active", map[string]any{"Active": active, "Recent": recent, "Waiting": s.Runner.Waiting()})
 }
 
 func (s *Server) syncInventory(w http.ResponseWriter, r *http.Request) {
@@ -280,6 +314,36 @@ type hostDetail struct {
 
 const maxImageVulns = 200
 
+// markInert flags the findings that count for nothing on this host: kernel
+// headers, and kernels in a container, which boots none of its own.
+func markInert(vs []*store.Vuln, inContainer bool) {
+	for _, v := range vs {
+		v.Inert = risk.InertAll(v.Packages, inContainer)
+	}
+}
+
+func countInert(vs []*store.Vuln) (n int) {
+	for _, v := range vs {
+		if v.Inert != "" {
+			n++
+		}
+	}
+	return n
+}
+
+// hideInert drops inert findings and returns how many it dropped.
+func hideInert(vs []*store.Vuln) ([]*store.Vuln, int) {
+	out, n := vs[:0:0], 0
+	for _, v := range vs {
+		if v.Inert != "" {
+			n++
+			continue
+		}
+		out = append(out, v)
+	}
+	return out, n
+}
+
 func (s *Server) loadHost(ctx context.Context, id string) (*hostDetail, error) {
 	h, err := s.Store.Host(ctx, id)
 	if err != nil {
@@ -293,6 +357,7 @@ func (s *Server) loadHost(ctx context.Context, id string) (*hostDetail, error) {
 		if d.Vulns, err = s.Store.ScanVulns(ctx, h.Scan.ID); err != nil {
 			return nil, err
 		}
+		markInert(d.Vulns, h.Kind == "lxc")
 		if d.Containers, err = s.Store.Containers(ctx, h.Scan.ID); err != nil {
 			return nil, err
 		}
@@ -348,6 +413,17 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	}
 	h := d.Host
 	isNode := h.Kind == "node"
+	showInert := r.URL.Query().Get("inert") == "1"
+	var inert int
+	if showInert {
+		for _, v := range d.Vulns {
+			if v.Inert != "" {
+				inert++
+			}
+		}
+	} else {
+		d.Vulns, inert = hideInert(d.Vulns)
+	}
 	var guests []*store.Host
 	var roll totals
 	var nodeX *nodeExposure
@@ -389,8 +465,8 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	if h.Scan != nil {
 		tabs = append(tabs, tab{"updates", "Updates", len(d.Updates)})
 	}
-	if len(d.Vulns) > 0 {
-		tabs = append(tabs, tab{"vulns", "Vulnerabilities", len(d.Vulns)})
+	if len(d.Vulns) > 0 || inert > 0 {
+		tabs = append(tabs, tab{"vulns", "Vulnerabilities", len(d.Vulns) - countInert(d.Vulns)})
 	}
 	if len(d.Containers) > 0 {
 		tabs = append(tabs, tab{"containers", "Containers", len(d.Containers)})
@@ -406,9 +482,9 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	// the review after the user confirms.
 	reviewing := busy && active.Kind == patch.KindReview
 	data := map[string]any{
-		"Title": h.Name, "D": d, "Tabs": tabs, "Tab": sel, "Guests": guests, "Roll": roll, "NodeX": nodeX,
+		"Title": h.Name, "D": d, "Tabs": tabs, "Tab": sel, "Guests": hostsTable{Rows: hostItems(guests)}, "Roll": roll, "NodeX": nodeX,
 		"Busy": busy && !reviewing, "Reviewing": reviewing, "ActiveJob": active, "LLM": s.llmEnabled(ctx),
-		"SelfHost": s.Runner.IsSelfHost(id), "SelfLimits": selfLimits,
+		"SelfHost": s.Runner.IsSelfHost(id), "SelfLimits": selfLimits, "Inert": inert, "ShowInert": showInert,
 		"Sets": map[string]int{
 			store.SetAll:      len(d.Updates),
 			store.SetSecurity: len(store.FilterSet(d.Updates, store.SetSecurity)),
@@ -417,6 +493,20 @@ func (s *Server) hostPage(w http.ResponseWriter, r *http.Request) {
 	}
 	if h.Scan != nil {
 		data["HX"] = risk.ParseExposure(h.Scan.Exposure)
+		tr := s.historyTrends(ctx, []string{h.ID})
+		data["Trend"] = tr
+		sec, _ := s.Store.SecurityPending(ctx, []string{h.ID})
+		data["KPIs"] = hostKPIs(h, tr, sec[h.ID], time.Now())
+		if sel == "summary" {
+			jobs, _ := s.Store.Jobs(ctx, h.ID, 200)
+			days := chartRange(r.URL.Query().Get("range"))
+			data["Chart"] = s.chart(ctx, []string{h.ID}, jobs, days, "/hosts/"+h.ID)
+			rows, _ := s.Store.HostDays(ctx, h.ID, store.Day(time.Now().AddDate(0, 0, -(days-1))))
+			data["Changes"] = bandChanges(rows, jobs)
+		}
+	}
+	if isNode {
+		data["NodeKPIs"] = nodeKPIs(h, len(guests), roll)
 	}
 	switch sel {
 	case "snapshots":
@@ -501,7 +591,9 @@ func (s *Server) containerPage(w http.ResponseWriter, r *http.Request) {
 	var c *containerView
 	for i := range cs {
 		if cs[i].ID == r.PathValue("cid") {
-			v := viewContainer(cs[i], s.Store.ContainerExcluded(ctx, id, cs[i].Name), s.Runner.IsSelfContainer(cs[i]))
+			excl := s.Store.ContainerExcluded(ctx, id, cs[i].Name)
+			v := viewContainer(cs[i], excl, s.Runner.IsSelfContainer(cs[i]))
+			v.Adopt = s.Runner.AdoptEligibility(cs[i], excl)
 			c = &v
 		}
 	}
@@ -530,6 +622,33 @@ func (s *Server) containerPage(w http.ResponseWriter, r *http.Request) {
 		"Title": c.Name, "Host": h, "C": c, "Vulns": vulns, "More": more, "Tabs": tabs, "Tab": pickTab(r, tabs),
 		"Busy": busy && active.Kind != patch.KindReview, "PVE": s.PVE != nil,
 	})
+}
+
+// adoptPreview renders the convert-to-compose dialog for one container:
+// the compose file labrat would write, the environment's variable names
+// (never their values) and what stops the conversion.
+func (s *Server) adoptPreview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id, err := hostIDFromPath(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	h, err := s.Store.Host(ctx, id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	data := map[string]any{"Host": h}
+	p, err := s.Runner.PreviewAdopt(ctx, h, r.PathValue("cid"))
+	if err != nil {
+		data["Err"] = err.Error()
+	} else {
+		data["P"] = p
+	}
+	active, busy := s.Store.ActiveJob(ctx, id)
+	data["Busy"] = busy && active.Kind != patch.KindReview
+	s.fragment(w, http.StatusOK, "ws_container.html", "adoptpreview", data)
 }
 
 // updateEvals looks up the cached evaluation of each update for the
@@ -587,6 +706,7 @@ var jobActions = map[string]string{
 	"scan": patch.KindScan, "apply": patch.KindApply, "rollback": patch.KindRollback, "review": patch.KindReview,
 	"containers-update": patch.KindContainerUpdate, "containers-rollback": patch.KindContainerRollback,
 	"containers-remove": patch.KindContainerRemove, "containers-bump": patch.KindContainerBump,
+	"containers-adopt": patch.KindContainerAdopt,
 }
 
 func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
@@ -632,6 +752,9 @@ func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	opts := optionsFromForm(r)
+	if kind == patch.KindContainerAdopt {
+		opts.Adopt = &patch.AdoptPlan{ContainerID: strings.TrimSpace(r.FormValue("cid")), ConfigHash: r.FormValue("config_hash")}
+	}
 	if needsSnapshotAck(kind) && opts.NoSnapshot && r.FormValue("ack_no_snapshot") != "1" {
 		redirectMsg(w, r, back, "err", "Confirm that you accept patching without a snapshot")
 		return
@@ -646,8 +769,19 @@ func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
 
 // ---- jobs ----
 
+// jobsPage: the task list is the Datacenter Tasks tab.
 func (s *Server) jobsPage(w http.ResponseWriter, r *http.Request) {
-	s.dashboard(w, r)
+	v := url.Values{}
+	for _, k := range []string{"status", "kind", "msg", "err"} {
+		if x := r.URL.Query().Get(k); x != "" {
+			v.Set(k, x)
+		}
+	}
+	to := "/?tab=tasks"
+	if e := v.Encode(); e != "" {
+		to += "&" + e
+	}
+	http.Redirect(w, r, to, http.StatusSeeOther)
 }
 
 func (s *Server) loadJob(r *http.Request) (*store.Job, []store.LogLine, error) {
@@ -712,6 +846,8 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		"TrivyDef":   containers.DefaultTrivyImage,
 		"TrivyOK":    s.Runner.Trivy != nil && s.Runner.Trivy.Available(),
 		"OwnNS":      s.Store.Setting(ctx, patch.SettingOwnNamespaces),
+		"AdoptDir":   s.Store.Setting(ctx, patch.SettingAdoptDir),
+		"AdoptDef":   containers.DefaultAdoptDir,
 	}
 	data["CExcl"], _ = s.Store.AllContainerExclusions(ctx)
 	self := s.Runner.Self()
@@ -735,6 +871,19 @@ func (s *Server) settingsPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.render(w, r, "settings.html", data)
+}
+
+// validAdoptDir accepts an empty setting (the default) or a plain
+// absolute directory other than the root.
+func validAdoptDir(d string) bool {
+	if d == "" {
+		return true
+	}
+	if d == "/" || !path.IsAbs(d) {
+		return false
+	}
+	_, err := containers.AdoptDir(d, "x")
+	return err == nil
 }
 
 // selfChoices lists the guests the "labrat runs on" picker offers.
@@ -774,6 +923,13 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 	var err error
 	msg := "Saved"
 	switch r.PathValue("section") {
+	case "scoring-banner":
+		if err := set(settingScoringBannerSeen, "1"); err != nil {
+			redirectMsg(w, r, "/", "err", err.Error())
+			return
+		}
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
 	case "llm":
 		p := r.FormValue("provider")
 		switch p {
@@ -851,11 +1007,14 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 	case "containers":
 		mode := r.FormValue("mode")
 		img := strings.TrimSpace(r.FormValue("trivy_image"))
+		adoptDir := strings.TrimRight(strings.TrimSpace(r.FormValue("adopt_dir")), "/")
 		switch {
 		case mode != patch.ContainersFull && mode != patch.ContainersDiscover && mode != patch.ContainersOff:
 			err = errors.New("unknown container scanning mode")
 		case img != "" && !containers.ValidTrivyImage(img):
 			err = errors.New("trivy image must be an image reference such as " + containers.DefaultTrivyImage)
+		case !validAdoptDir(adoptDir):
+			err = errors.New("adopted compose directory must be an absolute path such as " + containers.DefaultAdoptDir)
 		default:
 			if err = set("containers", mode); err == nil {
 				err = set("trivy_image", img)
@@ -863,6 +1022,9 @@ func (s *Server) settingsSubmit(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				ns := containers.ParseNamespaces(r.FormValue("own_namespaces"))
 				err = set(patch.SettingOwnNamespaces, strings.Join(ns, "\n"))
+			}
+			if err == nil {
+				err = set(patch.SettingAdoptDir, adoptDir)
 			}
 		}
 	case "self":

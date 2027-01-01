@@ -1,6 +1,6 @@
 # Adopting `docker run` containers into compose
 
-Status: draft 2027-01-01, awaiting approval.
+Status: approved 2027-01-01. Target: 0.2.0.
 
 §3 of `inventory-risk-container-updates.md` updates only compose-managed
 containers. A container started with a bare `docker run` shows "manual",

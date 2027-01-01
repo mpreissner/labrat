@@ -3,56 +3,76 @@
   <h1><svg class="ic"><use href="/static/icons.svg#datacenter"/></svg> Datacenter</h1>
   <div class="actions">
     <form method="post" action="/sync" class="inline"><button {{if not .PVE}}disabled title="Proxmox API not configured"{{end}}>Sync inventory</button></form>
-    <form method="post" action="/scan-all" class="inline"><button class="primary" {{if not .PVE}}disabled{{end}}>Scan all</button></form>
+    <form method="post" action="/scan-all" class="inline"><button {{if not .PVE}}disabled{{end}}>Scan all</button></form>
+    {{if .HostCount}}<details class="menu">
+      <summary class="button primary">Patch ▾</summary>
+      <div class="menu-list" role="menu">
+        <button role="menuitem" class="danger" hx-get="/patch/security" hx-target="#patchdialog" hx-swap="innerHTML">Security patches…</button>
+        <button role="menuitem" hx-get="/patch/feature" hx-target="#patchdialog" hx-swap="innerHTML">Feature patches…</button>
+        <button role="menuitem" hx-get="/patch/all" hx-target="#patchdialog" hx-swap="innerHTML">All patches…</button>
+      </div>
+    </details>{{end}}
   </div>
 </div>
 {{if not .PVE}}<div class="flash warn">Proxmox API is not configured. Set <code>LABRAT_PVE_URL</code>, <code>LABRAT_PVE_TOKEN_ID</code> and <code>LABRAT_PVE_TOKEN_SECRET</code> and restart.</div>{{end}}
 {{template "tabs" .}}
 
 {{if eq .Tab "summary"}}
-<section class="tiles">
-  <div class="tile"><b>{{.T.InScope}}</b><span>hosts in scope</span></div>
-  <div class="tile"><b>{{.T.Updates}}</b><span>pending updates</span></div>
-  <div class="tile"><b>{{.T.Fixable}}</b><span>vulns fixable</span></div>
-  <div class="tile {{if .T.KEV}}hot{{end}}"><b>{{.T.KEV}}</b><span>known exploited</span></div>
-  <div class="tile {{if .T.High}}warm{{end}}"><b>{{.T.High}}</b><span>high patch risk</span></div>
-  <div class="tile"><b>{{.T.Reboot}}</b><span>need reboot</span></div>
-  <div class="tile {{if .T.Failed}}warm{{end}}"><b>{{.T.Failed}}</b><span>failed services</span></div>
-  <div class="tile"><b>{{.T.Unscanned}}</b><span>not scanned</span></div>
+{{with .ScoringBanner}}<div class="flash">Since {{.}} labrat checks every installed package against OSV, not only those with a pending update, so hosts show more findings than before. The jump comes from better coverage, not from new problems. Kernel headers, and kernels inside containers, are listed as inert and no longer count.
+  <form method="post" action="/settings/scoring-banner" class="inline"><button class="small">Dismiss</button></form></div>{{end}}
+{{if .HostCount}}
+{{template "kpis" .KPIs}}
+<div class="dash">
+{{template "chartcard" .Chart}}
+<section class="card span2">
+  <header class="card-head"><h2>Most exposed</h2><a href="/?tab=hosts&amp;sort=exposure">View all →</a></header>
+  {{with .X}}{{if .Top}}<ol class="rows">{{range .Top}}<li>
+    <a href="{{hostURL .ID}}"><b>{{.Name}}</b></a> <span class="muted small">{{.ID}}</span>
+    <span class="end">{{with .Spark}}<span class="trend">{{.}}</span>{{end}}<span class="num">≈{{.Value}}</span> {{template "band" .Band}}</span>
+    {{if .Privileged}}<span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}
+    {{if .Why}}<div class="muted small">{{.Why}}</div>{{else}}{{with .Reasons}}<div class="muted small">{{index . 0}}</div>{{end}}{{end}}
+  </li>{{end}}</ol>
+  {{else if .Scanned}}<p class="empty">No host carries exposure. Nothing to do here.</p>
+  {{else}}<p class="empty">No host scanned yet: click <b>Scan all</b>.</p>{{end}}{{end}}
 </section>
-{{with .X}}{{if .Scanned}}
-<section class="card exposure">
-  <h2>Security exposure {{template "band" .Band}} <span class="muted small">≈{{.Value}} likely exploitable · rolled up from every host, container and package</span></h2>
-  <div class="cols">
+<section class="card span2">
+  <header class="card-head"><h2>Exposure by source</h2><a href="/?tab=vulns">View all →</a></header>
+  {{if .X.Value.IsZero}}<p class="empty">No exposure from any source{{if not .X.Scanned}} yet: click <b>Scan all</b>{{end}}.</p>
+  {{else}}
+  <svg class="bar" viewBox="0 0 100 6" preserveAspectRatio="none" role="img" aria-label="share of exposure by source">{{range .Shares}}{{if .W}}<rect class="{{.Class}}" x="{{printf "%.2f" .X}}" y="0" width="{{printf "%.2f" .W}}" height="6"><title>{{.Name}} {{.Pct}}%</title></rect>{{end}}{{end}}</svg>
   <table class="grid compact">
-    <thead><tr><th>Source</th><th>Findings</th><th>Fixable</th><th>Unfixed</th><th>KEV</th><th>Likely exploitable</th></tr></thead>
-    <tbody>{{range .Sources}}<tr>
-      <td data-l="Source">{{.Name}}</td>
-      <td data-l="Findings">{{.Total}}</td>
-      <td data-l="Fixable">{{.Fixable}}</td>
-      <td data-l="Unfixed">{{.Unfixed}}</td>
-      <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">{{.KEV}}</span>{{else}}0{{end}}</td>
-      <td data-l="Likely exploitable">{{if .Expected}}≈{{xp .Expected}}{{else}}—{{end}}</td>
+    <thead><tr><th>Source</th><th class="num">Findings</th><th class="num">Fixable</th><th class="num">KEV</th><th class="num">Likely exploitable</th><th class="num">Share</th></tr></thead>
+    <tbody>{{range .Shares}}<tr>
+      <td data-l="Source"><span class="sw {{.Class}}"></span>{{.Name}}</td>
+      <td data-l="Findings" class="num">{{.Total}}</td>
+      <td data-l="Fixable" class="num">{{.Fixable}}</td>
+      <td data-l="KEV" class="num">{{if .KEV}}<span class="badge sev-critical">{{.KEV}}</span>{{else}}0{{end}}</td>
+      <td data-l="Likely exploitable" class="num">≈{{xp .Expected}}</td>
+      <td data-l="Share" class="num">{{.Pct}}%</td>
     </tr>{{end}}</tbody>
   </table>
-  {{if .Top}}<div>
-    <h3>Most exposed</h3>
-    <ol class="plain top">{{range .Top}}<li><a href="{{hostURL .ID}}">{{.Name}}</a> {{template "band" .Band}} ≈{{.Value}}{{if .Privileged}} <span class="badge b-high" title="privileged LXC: root inside is root on the node">privileged</span>{{end}}{{with .Reasons}}<div class="muted small">{{index . 0}}</div>{{end}}</li>{{end}}</ol>
-  </div>{{end}}
-  </div>
+  {{end}}
+  <p class="muted small">Likely exploitable sums each finding's chance of exploitation (EPSS), with known-exploited findings counted as 1. Inert findings (kernel headers, kernels inside containers) do not count.</p>
 </section>
-{{end}}{{end}}
-{{if .Hosts}}
-<div class="patchbar">
-  <button class="danger" hx-get="/patch/security" hx-target="#patchdialog" hx-swap="innerHTML">Apply Security Patches</button>
-  <button hx-get="/patch/feature" hx-target="#patchdialog" hx-swap="innerHTML">Apply Feature Patches</button>
-  <button hx-get="/patch/all" hx-target="#patchdialog" hx-swap="innerHTML">Apply All Patches</button>
-</div>
-{{end}}
 {{template "active" .}}
+</div>
+{{else}}
+<section class="card"><p class="empty">No hosts in scope yet. {{if .PVE}}Click <b>Sync inventory</b> to pull guests and nodes from Proxmox, then <b>Scan all</b>.{{else}}Configure the Proxmox API first.{{end}}</p></section>
+{{end}}
 
-{{else if eq .Tab "hosts"}}
-{{if .Hosts}}{{template "hoststable" .Hosts}}
+{{else if eq .Tab "hosts"}}{{$q := .Q}}
+{{if .HostCount}}
+<div class="listbar">
+  <form method="get" action="/" class="inline" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML">
+    <input type="hidden" name="tab" value="hosts">{{with $q.Get "f"}}<input type="hidden" name="f" value="{{.}}">{{end}}{{with $q.Get "sort"}}<input type="hidden" name="sort" value="{{.}}">{{end}}
+    <input type="search" name="q" value="{{$q.Get "q"}}" placeholder="Name, ID, node or OS" aria-label="Filter hosts">
+  </form>
+  <div class="chips">
+    <a href="{{$q.Href "f" ""}}" {{if not ($q.Get "f")}}class="on"{{end}}>all</a>
+    {{range .HostFilters}}<a href="{{$q.Toggle "f" (index . 0)}}" {{if $q.Is "f" (index . 0)}}class="on"{{end}}>{{index . 1}}</a>{{end}}
+  </div>
+</div>
+{{template "hoststable" .Hosts}}
 {{else}}
 <p class="muted">No hosts in scope. {{if .PVE}}Click <b>Sync inventory</b> to pull guests and nodes from Proxmox.{{end}}</p>
 {{end}}
@@ -67,24 +87,35 @@
 </details>
 {{end}}
 
-{{else if eq .Tab "vulns"}}
-{{if .Roll}}
-{{with .RollMore}}<p class="muted">Showing the 500 most urgent; {{.}} more not shown. Open a host for its full list.</p>{{end}}
-{{end}}
-<div class="chips">
-  <a href="?tab=vulns" {{if not .Src}}class="on"{{end}}>every source</a>
-  <a href="?tab=vulns&amp;src=os" {{if eq .Src "os"}}class="on"{{end}}>OS packages</a>
-  <a href="?tab=vulns&amp;src=container" {{if eq .Src "container"}}class="on"{{end}}>container images</a>
+{{else if eq .Tab "vulns"}}{{$q := .Q}}
+{{with .RollMore}}<p class="muted">Showing the 500 most urgent; {{.}} more not shown. Narrow the filters or open a host for its full list.</p>{{end}}
+<div class="listbar">
+  <form method="get" action="/" class="inline" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML">
+    <input type="hidden" name="tab" value="vulns">{{range $k := (list "src" "inert" "kev" "fix" "sev" "sort")}}{{with $q.Get $k}}<input type="hidden" name="{{$k}}" value="{{.}}">{{end}}{{end}}
+    <input type="search" name="q" value="{{$q.Get "q"}}" placeholder="ID, CVE, package or host" aria-label="Filter vulnerabilities">
+  </form>
+  <div class="chips">
+    <a href="{{$q.Href "src" ""}}" {{if not .Src}}class="on"{{end}}>every source</a>
+    <a href="{{$q.Href "src" "os"}}" {{if eq .Src "os"}}class="on"{{end}}>OS packages</a>
+    <a href="{{$q.Href "src" "container"}}" {{if eq .Src "container"}}class="on"{{end}}>container images</a>
+    <span class="sep"></span>
+    <a href="{{$q.Toggle "kev" "1"}}" {{if $q.Is "kev" "1"}}class="on"{{end}}>known exploited</a>
+    <a href="{{$q.Toggle "fix" "fixable"}}" {{if $q.Is "fix" "fixable"}}class="on"{{end}}>fix available</a>
+    <a href="{{$q.Toggle "fix" "open"}}" {{if $q.Is "fix" "open"}}class="on"{{end}}>no fix yet</a>
+    <span class="sep"></span>
+    {{range .Sevs}}<a href="{{$q.Toggle "sev" .}}" {{if $q.Is "sev" .}}class="on"{{end}}>{{.}}</a>{{end}}
+    {{if or .Inert .ShowInert}}<span class="sep"></span><a href="{{$q.Toggle "inert" "1"}}" {{if .ShowInert}}class="on"{{end}} title="kernel headers, and kernels in containers where no kernel of their own boots: listed, but they count for nothing">{{if .ShowInert}}showing inert findings{{else}}{{.Inert}} inert hidden{{end}}</a>{{end}}
+  </div>
 </div>
 {{if .Roll}}
 <table class="grid">
-<thead><tr><th>ID</th><th>Score</th><th>KEV</th><th>EPSS</th><th>Source</th><th>Where</th><th>Fix</th><th>Summary</th></tr></thead>
+<thead><tr><th>ID</th>{{template "sorth" (th $q "cvss" "Score" false)}}{{template "sorth" (th $q "exposure" "KEV" false)}}{{template "sorth" (th $q "epss" "EPSS" true)}}<th>Source</th>{{template "sorth" (th $q "hosts" "Where" false)}}<th>Fix</th><th>Summary</th></tr></thead>
 <tbody>
 {{range .Roll}}<tr>
   <td data-l="ID"><a href="{{.URL}}" rel="noopener noreferrer" target="_blank">{{.ID}}</a>{{if .CVEs}}<div class="muted small">{{join .CVEs " "}}</div>{{end}}</td>
   <td data-l="Score">{{if .CVSSScore}}<span class="badge sev-{{sev .CVSSScore}}">{{f1 .CVSSScore}}</span>{{else}}{{or .Severity "—"}}{{end}}</td>
   <td data-l="KEV">{{if .KEV}}<span class="badge sev-critical">KEV</span>{{end}}</td>
-  <td data-l="EPSS">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
+  <td data-l="EPSS" class="num">{{if .EPSS}}{{pct .EPSS}}{{end}}</td>
   <td data-l="Source">{{if .OS}}<span class="badge b-none">OS</span>{{end}} {{if .InImage}}<span class="badge b-none">container</span>{{end}}</td>
   <td data-l="Where" class="wrap small">{{range $i, $h := .Hosts}}{{if $i}}, {{end}}<a href="{{$h.Href}}">{{$h.Name}}{{with $h.Container}}/{{.}}{{end}}</a>{{end}}</td>
   <td data-l="Fix">{{if eq .Fixed (len .Hosts)}}<span class="badge st-ok">fix available</span>{{else if .Fixed}}<span class="badge st-degraded">{{.Fixed}} of {{len .Hosts}}</span>{{else}}<span class="badge st-degraded">open</span>{{end}}</td>
@@ -92,30 +123,66 @@
 </tr>{{end}}
 </tbody>
 </table>
-{{else}}<p class="muted">No known vulnerabilities {{if eq .Src "os"}}in OS packages {{else if eq .Src "container"}}in container images {{end}}on scanned hosts.</p>{{end}}
+{{else}}<p class="muted">No known vulnerabilities match{{if eq .Src "os"}} in OS packages{{else if eq .Src "container"}} in container images{{end}}.</p>{{end}}
 
-{{else if eq .Tab "tasks"}}
+{{else if eq .Tab "containers"}}{{$q := .Q}}
+{{if .ContainerTotal}}
+<div class="listbar">
+  <form method="get" action="/" class="inline" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML">
+    <input type="hidden" name="tab" value="containers">{{range $k := (list "status" "class" "managed" "kev" "sort")}}{{with $q.Get $k}}<input type="hidden" name="{{$k}}" value="{{.}}">{{end}}{{end}}
+    <input type="search" name="q" value="{{$q.Get "q"}}" placeholder="Container, image, host or project" aria-label="Filter containers">
+  </form>
+  <div class="chips">
+    <a href="{{$q.Href "status" "" "class" "" "managed" "" "kev" ""}}" {{if not (or ($q.Get "status") ($q.Get "class") ($q.Get "managed") ($q.Get "kev"))}}class="on"{{end}}>all</a>
+    <a href="{{$q.Toggle "kev" "1"}}" {{if $q.Is "kev" "1"}}class="on"{{end}}>known exploited</a>
+    <a href="{{$q.Toggle "status" "outdated"}}" {{if $q.Is "status" "outdated"}}class="on"{{end}}>newer image</a>
+    <span class="sep"></span>
+    <a href="{{$q.Toggle "class" "off-the-shelf"}}" {{if $q.Is "class" "off-the-shelf"}}class="on"{{end}}>off-the-shelf</a>
+    <a href="{{$q.Toggle "class" "pinned"}}" {{if $q.Is "class" "pinned"}}class="on"{{end}}>pinned</a>
+    <a href="{{$q.Toggle "class" "custom"}}" {{if $q.Is "class" "custom"}}class="on"{{end}}>custom</a>
+    <span class="sep"></span>
+    <a href="{{$q.Toggle "managed" "compose"}}" {{if $q.Is "managed" "compose"}}class="on"{{end}}>compose</a>
+    <a href="{{$q.Toggle "managed" "run"}}" {{if $q.Is "managed" "run"}}class="on"{{end}} title="started with docker run">docker run</a>
+    <a href="{{$q.Toggle "managed" "podman"}}" {{if $q.Is "managed" "podman"}}class="on"{{end}}>podman</a>
+  </div>
+</div>
+<table class="grid">
+<thead><tr>{{template "sorth" (th $q "name" "Container" false)}}{{template "sorth" (th $q "host" "Host" false)}}{{template "sorth" (th $q "image" "Image" false)}}<th>Managed by</th><th>Image update</th><th>Class</th>{{template "sorth" (th $q "exposure" "Exposure" false)}}{{template "sorth" (th $q "cves" "CVEs" false)}}</tr></thead>
+<tbody>
+{{range .Containers}}<tr>
+  <td data-l="Container"><a href="{{.Href}}">{{.Name}}</a>{{if .Project}}<div class="muted small">{{.Project}}{{with .Service}} / {{.}}{{end}}</div>{{end}}{{if .Self}} <span class="badge b-medium" title="labrat's own container: never updated or removed here">labrat</span>{{end}}{{if not .Running}} <span class="badge">{{.State}}</span>{{end}}</td>
+  <td data-l="Host"><a href="{{hostURL .Host.ID}}?tab=containers">{{.Host.Name}}</a></td>
+  <td data-l="Image" class="wrap small">{{.ImageRef}}</td>
+  <td data-l="Managed by" class="small">{{if eq .Managed "run"}}docker run{{if .Adopt.OK}} <a href="{{.Href}}#adopt" class="badge st-ok" title="convert to a compose deployment">adopt</a>{{end}}{{else}}{{.Managed}}{{with .SystemdUnit}}<div class="muted">{{.}}</div>{{end}}{{end}}</td>
+  <td data-l="Image update">{{if eq .UpdateStatus "outdated"}}<span class="badge st-degraded">newer image</span>{{else if eq .UpdateStatus "current"}}<span class="badge st-ok">current</span>{{else}}<span class="badge">{{or .UpdateStatus "unknown"}}</span>{{end}}</td>
+  <td data-l="Class">{{template "cclass" .}}</td>
+  <td data-l="Exposure">{{if .Band}}{{template "band" .Band}} <span class="muted">≈{{.X}}</span>{{else}}<span class="muted">none</span>{{end}}</td>
+  <td data-l="CVEs">{{if .Scanned}}{{if .VulnTotal}}{{with index .Counts "critical"}}<span class="badge sev-critical">{{.}}</span> {{end}}{{with index .Counts "high"}}<span class="badge sev-high">{{.}}</span> {{end}}<span class="muted small">{{.VulnTotal}} total{{if .KEV}} · {{.KEV}} KEV{{end}}</span>{{else}}<span class="badge st-ok">none known</span>{{end}}{{else if .ScanError}}<span class="badge st-failed" title="{{.ScanError}}">not scanned</span>{{else}}<span class="muted">pending</span>{{end}}</td>
+</tr>{{else}}<tr><td colspan="8" class="muted">No containers match.</td></tr>{{end}}
+</tbody>
+</table>
+{{else}}<p class="muted">No containers found on scanned hosts.</p>{{end}}
+
+{{else if eq .Tab "tasks"}}{{$q := .Q}}
 <div class="chips">
-  <a href="?tab=tasks{{with .FKind}}&amp;kind={{.}}{{end}}" {{if not .FStatus}}class="on"{{end}}>any status</a>
-  {{range .Statuses}}<a href="?tab=tasks&amp;status={{.}}{{with $.FKind}}&amp;kind={{.}}{{end}}" {{if eq . $.FStatus}}class="on"{{end}}>{{.}}</a>{{end}}
+  <a href="{{$q.Href "status" ""}}" {{if not .FStatus}}class="on"{{end}}>any status</a>
+  {{range .Statuses}}<a href="{{$q.Href "status" .}}" {{if eq . $.FStatus}}class="on"{{end}}>{{.}}</a>{{end}}
 </div>
 <div class="chips">
-  <a href="?tab=tasks{{with .FStatus}}&amp;status={{.}}{{end}}" {{if not .FKind}}class="on"{{end}}>any kind</a>
-  {{range .Kinds}}<a href="?tab=tasks&amp;kind={{.}}{{with $.FStatus}}&amp;status={{.}}{{end}}" {{if eq . $.FKind}}class="on"{{end}}>{{.}}</a>{{end}}
+  <a href="{{$q.Href "kind" ""}}" {{if not .FKind}}class="on"{{end}}>any kind</a>
+  {{range .Kinds}}<a href="{{$q.Href "kind" .}}" {{if eq . $.FKind}}class="on"{{end}}>{{.}}</a>{{end}}
 </div>
 {{template "jobstable" .Jobs}}
 {{end}}
 {{end}}
 
 {{define "active"}}
-<div id="active" hx-get="/fragments/active" hx-trigger="every 4s" hx-target="this" hx-swap="outerHTML">
-{{if .Active}}
-<section class="card">
-  <h2>Running now</h2>
-  <ul class="plain">
-  {{range .Active}}<li>{{template "status" .Status}} <a href="/jobs/{{.ID}}">#{{.ID}} {{.Kind}}</a>{{with optsummary .Options}} <span class="muted">({{.}})</span>{{end}} on <a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a>{{with index $.Waiting .ID}} <span class="muted">· waiting for {{.}}</span>{{end}} <span class="muted">{{ago .CreatedAt}}</span></li>{{end}}
+<section id="active" class="card span3" hx-get="/fragments/active" hx-trigger="every 4s" hx-target="this" hx-swap="outerHTML">
+  <header class="card-head"><h2>Recent activity</h2><a href="/?tab=tasks">View all →</a></header>
+  {{if or .Active .Recent}}<ul class="rows">
+  {{range .Active}}<li class="live">{{template "status" .Status}} <a href="/jobs/{{.ID}}">#{{.ID}} {{.Kind}}</a>{{with optsummary .Options}} <span class="muted">({{.}})</span>{{end}} on <a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a>{{with index $.Waiting .ID}} <span class="muted">· waiting for {{.}}</span>{{end}} <span class="end muted small">started {{ago .CreatedAt}}</span></li>{{end}}
+  {{range .Recent}}<li>{{template "status" .Status}} <a href="/jobs/{{.ID}}">#{{.ID}} {{.Kind}}</a>{{with optsummary .Options}} <span class="muted">({{.}})</span>{{end}} on <a href="{{hostURL .HostID}}">{{or .HostName .HostID}}</a> <span class="end muted small">{{ago .FinishedAt}}</span></li>{{end}}
   </ul>
+  {{else}}<p class="empty">No jobs yet. Scans run on schedule, or start one with <b>Scan all</b>.</p>{{end}}
 </section>
-{{end}}
-</div>
 {{end}}

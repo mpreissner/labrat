@@ -149,3 +149,58 @@ func (s *Server) apiSync(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"hosts": n})
 }
+
+// historyDays reads ?days= (default 90, at most store.HistoryDays).
+func historyDays(r *http.Request) (from, to string) {
+	days := 90
+	if n, err := strconv.Atoi(r.URL.Query().Get("days")); err == nil && n > 0 {
+		days = min(n, store.HistoryDays)
+	}
+	now := time.Now()
+	return store.Day(now.AddDate(0, 0, -(days - 1))), store.Day(now)
+}
+
+// apiHostHistory returns one host's daily rows, a missed day carrying the
+// row before it.
+func (s *Server) apiHostHistory(w http.ResponseWriter, r *http.Request) {
+	id, err := hostIDFromPath(r)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	if _, err := s.Store.Host(r.Context(), id); err != nil {
+		apiError(w, err)
+		return
+	}
+	from, to := historyDays(r)
+	days, err := s.Store.History(r.Context(), []string{id}, from, to)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"host": id, "from": from, "to": to, "days": nonNil(days)})
+}
+
+// apiHistory returns the daily rollup of the hosts in scope today.
+func (s *Server) apiHistory(w http.ResponseWriter, r *http.Request) {
+	hosts, err := s.Store.Hosts(r.Context())
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	from, to := historyDays(r)
+	days, err := s.Store.History(r.Context(), hostIDs(hosts), from, to)
+	if err != nil {
+		apiError(w, err)
+		return
+	}
+	historyBand(days)
+	writeJSON(w, http.StatusOK, map[string]any{"from": from, "to": to, "days": nonNil(days)})
+}
+
+func nonNil(d []store.HostDay) []store.HostDay {
+	if d == nil {
+		return []store.HostDay{}
+	}
+	return d
+}

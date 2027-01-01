@@ -23,6 +23,8 @@ type containerView struct {
 	Excluded bool
 	Self     bool // labrat's own container: never updated or removed here
 	Running  bool
+	// Adopt: whether it can be converted to a compose deployment.
+	Adopt containers.Eligibility
 	// Version bumps: the verdict and risk of moving to the patch and the
 	// next release tag, and where to read the release notes.
 	PatchElig, NextElig containers.Eligibility
@@ -74,6 +76,7 @@ func (s *Server) containerViews(ctx context.Context, hostID string, cs []store.C
 	out := make([]containerView, len(cs))
 	for i, c := range cs {
 		out[i] = viewContainer(c, excl[c.Name], s.Runner.IsSelfContainer(c))
+		out[i].Adopt = s.Runner.AdoptEligibility(c, excl[c.Name])
 	}
 	return out, nil
 }
@@ -84,6 +87,7 @@ type containerSummary struct {
 	Skipped   []string // "name: reason" for containers updatable only on their own
 	Removable int
 	Patchable int // in a bulk patch bump
+	Adoptable int // docker run containers that can be brought under compose
 }
 
 func summarizeContainers(vs []containerView) containerSummary {
@@ -100,6 +104,9 @@ func summarizeContainers(vs []containerView) containerSummary {
 		}
 		if v.PatchElig.OK {
 			sum.Patchable++
+		}
+		if v.Adopt.OK {
+			sum.Adoptable++
 		}
 	}
 	return sum
@@ -126,7 +133,7 @@ func containerOptions(r *http.Request, opts *patch.Options) {
 // needsSnapshotAck: skipping the snapshot of these jobs must be confirmed.
 func needsSnapshotAck(kind string) bool {
 	return kind == patch.KindApply || kind == patch.KindContainerUpdate || kind == patch.KindContainerRemove ||
-		kind == patch.KindContainerBump
+		kind == patch.KindContainerBump || kind == patch.KindContainerAdopt
 }
 
 // setContainerExcluded excludes or includes a container of the host's

@@ -23,6 +23,12 @@ import (
 
 func newTestServer(t *testing.T) (*httptest.Server, *store.Store, *http.Client) {
 	t.Helper()
+	ts, st, c, _ := newTestServerRunner(t)
+	return ts, st, c
+}
+
+func newTestServerRunner(t *testing.T) (*httptest.Server, *store.Store, *http.Client, *patch.Runner) {
+	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "t.db"))
 	if err != nil {
@@ -49,7 +55,7 @@ func newTestServer(t *testing.T) (*httptest.Server, *store.Store, *http.Client) 
 
 	jar := &cookieJar{}
 	c := &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return ts, st, c
+	return ts, st, c, rn
 }
 
 func seed(t *testing.T, st *store.Store) {
@@ -162,7 +168,7 @@ func TestAuthAndPages(t *testing.T) {
 		"/hosts/qemu/101?tab=containers": {"proxy", "edge / proxy", "newer image", "1 critical", "1 low", "1 of 2 fixed upstream"},
 		"/hosts/node/pve1":               {"pve1"},
 		"/hosts/lxc/200":                 {"appliance"},
-		"/jobs":                          {"web01"},
+		"/?tab=tasks":                    {"web01", `href="/?tab=hosts"`, `href="/?tab=vulns"`, `href="/?tab=containers"`},
 		"/jobs/1":                        {`data-open-job="1"`, "degraded"},
 		"/jobs/1/log":                    {"hello &lt;world&gt;"},
 		"/settings":                      {"ssh-ed25519", "Container scanning", "mirror.gcr.io/aquasec/trivy"},
@@ -428,7 +434,7 @@ func TestPatchSets(t *testing.T) {
 	}
 
 	loc := submit(scan, nil)
-	if !strings.HasPrefix(loc, "/jobs?msg=") || !strings.Contains(loc, "Queued 1 job; 1 skipped") || !strings.Contains(loc, "pve1") {
+	if !strings.HasPrefix(loc, "/?tab=tasks&msg=") || !strings.Contains(loc, "Queued 1 job; 1 skipped") || !strings.Contains(loc, "pve1") {
 		t.Fatalf("submit redirected to %q", loc)
 	}
 	if j, _ := st.Job(ctx, rid); j.Status != "failed" || !strings.Contains(j.Error, "superseded") {
@@ -696,7 +702,7 @@ func TestContainerBumpUI(t *testing.T) {
 }
 
 func TestSelfGuardUI(t *testing.T) {
-	ts, st, c := newTestServer(t)
+	ts, st, c, rn := newTestServerRunner(t)
 	ctx := context.Background()
 	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
 
@@ -704,6 +710,19 @@ func TestSelfGuardUI(t *testing.T) {
 	if !strings.Contains(body, "labrat has not found its own host yet") {
 		t.Error("settings lacks the not-found notice")
 	}
+	// Detection without an override shows in the select.
+	if err := st.SetSetting(ctx, patch.SettingSelfHost, "qemu/101"); err != nil {
+		t.Fatal(err)
+	}
+	rn.LoadSelf(ctx)
+	_, body = get(t, c, ts.URL+"/settings")
+	if !strings.Contains(body, "detected: web01 (qemu/101)") {
+		t.Error("settings select does not show the detected host")
+	}
+	if err := st.SetSetting(ctx, patch.SettingSelfHost, ""); err != nil {
+		t.Fatal(err)
+	}
+	rn.LoadSelf(ctx)
 	r := post(t, c, ts, "/settings/self", url.Values{"self_host": {"node/pve1"}}, ts.URL)
 	if loc := r.Header.Get("Location"); !strings.Contains(loc, "err=") {
 		t.Errorf("node as labrat's host redirected to %q", loc)
@@ -769,5 +788,85 @@ func TestSelfGuardUI(t *testing.T) {
 		if strings.Contains(body, bad) {
 			t.Errorf("labrat container page offers %q", bad)
 		}
+	}
+}
+
+func TestAdoptUI(t *testing.T) {
+	ts, st, c := newTestServer(t)
+	ctx := context.Background()
+	post(t, c, ts, "/login", url.Values{"password": {"correct horse"}}, ts.URL)
+
+	id, err := st.StartScan(ctx, "qemu/101")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishScan(ctx, &store.ScanResult{Scan: store.Scan{ID: id, HostID: "qemu/101", Status: "ok", Platform: "debian"}}); err != nil {
+		t.Fatal(err)
+	}
+	img := "sha256:" + strings.Repeat("c", 64)
+	if err := st.PutImages(ctx, []store.ContainerImage{{ID: img, RepoTags: []string{"nginx:1.27"}, Title: "nginx"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.PutContainers(ctx, id, []store.Container{
+		{ID: "r1", Name: "web", ImageRef: "nginx:1.27", ImageID: img, State: "running", Runtime: "docker", UpdateClass: "off-the-shelf"},
+		{ID: "r2", Name: "portainer-agent", ImageRef: "nginx:1.27", ImageID: img, State: "running", Runtime: "docker", Owner: "portainer", UpdateClass: "off-the-shelf"},
+		{ID: "k1", Name: "app", ImageRef: "nginx:1.27", ImageID: img, State: "running", Runtime: "docker", Project: "app", Service: "app", UpdateClass: "off-the-shelf"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, body := get(t, c, ts.URL+"/hosts/qemu/101")
+	if !strings.Contains(body, "1 container started with <code>docker run</code> can be brought under compose") {
+		t.Error("host summary lacks the adoption note")
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101?tab=containers")
+	if !strings.Contains(body, "1 container was started with <code>docker run</code> and can be brought under compose") {
+		t.Error("containers tab lacks the adoption note")
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101/containers/r1")
+	for _, want := range []string{"Convert to compose", `hx-get="/hosts/qemu/101/containers/r1/adopt"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("docker run container page lacks %q", want)
+		}
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101/containers/r2")
+	if strings.Contains(body, "/adopt") || !strings.Contains(body, "Not convertible to compose: managed by portainer") {
+		t.Error("portainer container: want the reason, no convert button")
+	}
+	_, body = get(t, c, ts.URL+"/hosts/qemu/101/containers/k1")
+	if strings.Contains(body, "/adopt") || strings.Contains(body, "Not convertible") {
+		t.Error("compose container offers or explains conversion")
+	}
+
+	// The preview of an unknown container is an error fragment.
+	code, body := get(t, c, ts.URL+"/hosts/qemu/101/containers/nope/adopt")
+	if code != http.StatusOK || !strings.Contains(body, `class="flash err"`) {
+		t.Errorf("preview of unknown container = %d %q", code, body)
+	}
+	// Queuing needs the previewed configuration hash.
+	r := post(t, c, ts, "/hosts/qemu/101/containers-adopt", url.Values{"cid": {"r1"}, "config_hash": {"bogus"}}, ts.URL)
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "err=") {
+		t.Errorf("adopt without a valid hash redirected to %q", loc)
+	}
+	r = post(t, c, ts, "/hosts/qemu/101/containers-adopt", url.Values{"cid": {"r1"}, "config_hash": {strings.Repeat("a", 64)}, "no_snapshot": {"1"}}, ts.URL)
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "Confirm") {
+		t.Errorf("unacknowledged no-snapshot adopt redirected to %q", loc)
+	}
+
+	// The adopted compose directory setting.
+	post(t, c, ts, "/settings/containers", url.Values{"mode": {"discover"}, "adopt_dir": {"/srv/compose/"}}, ts.URL)
+	if v := st.Setting(ctx, patch.SettingAdoptDir); v != "/srv/compose" {
+		t.Errorf("adopt_dir = %q", v)
+	}
+	r = post(t, c, ts, "/settings/containers", url.Values{"mode": {"discover"}, "adopt_dir": {"compose"}}, ts.URL)
+	if loc := r.Header.Get("Location"); !strings.Contains(loc, "err=") {
+		t.Errorf("relative adopt_dir redirected to %q", loc)
+	}
+	if v := st.Setting(ctx, patch.SettingAdoptDir); v != "/srv/compose" {
+		t.Errorf("adopt_dir after a bad value = %q", v)
+	}
+	_, body = get(t, c, ts.URL+"/settings")
+	if !strings.Contains(body, `name="adopt_dir" value="/srv/compose"`) {
+		t.Error("settings lacks the adopted compose directory")
 	}
 }

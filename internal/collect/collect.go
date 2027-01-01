@@ -275,6 +275,10 @@ type Container struct {
 	SystemdUnit string
 	// AutoUpdate is podman's io.containers.autoupdate label.
 	AutoUpdate string
+	// Owner names an orchestrator whose labels the container carries
+	// (home-assistant, swarm, kubernetes, portainer): it manages the
+	// container, so labrat does not recreate it outside compose.
+	Owner string
 }
 
 // Image is one image used by a container.
@@ -509,12 +513,15 @@ func ParseContainers(lines []string) ([]Container, string) {
 		if !strings.HasPrefix(f[3], "sha256:") {
 			continue
 		}
-		// 17 template fields, then the compose-files check. Output from
-		// the 0.1.0 collector has 15 template fields.
-		missing := ""
-		if len(f) >= 18 {
+		// 18 template fields, then the compose-files check. Output from
+		// the 0.1.1 collector has 17 template fields, from 0.1.0 15.
+		missing, labels := "", ""
+		switch {
+		case len(f) >= 19:
+			missing, labels = f[18], f[17]
+		case len(f) == 18:
 			missing = f[17]
-		} else if len(f) == 16 {
+		case len(f) == 16:
 			missing, f = f[15], f[:15]
 		}
 		for len(f) < 17 {
@@ -533,6 +540,7 @@ func ParseContainers(lines []string) ([]Container, string) {
 			SystemdUnit:    strings.TrimSpace(f[15]),
 			AutoUpdate:     strings.TrimSpace(f[16]),
 			ComposeMissing: strings.TrimSpace(missing) == "0",
+			Owner:          OwnerFromLabels(strings.Fields(labels)),
 			Runtime:        rt,
 		})
 	}
@@ -1103,4 +1111,33 @@ func fillInstalled(updates []Update, pkgs []Package) {
 			updates[i].Source = updates[i].Name
 		}
 	}
+}
+
+// Owners: labels that mean something other than docker run manages a
+// container. Recreating it under compose would fight that manager.
+const (
+	OwnerHass      = "home-assistant"
+	OwnerSwarm     = "swarm"
+	OwnerK8s       = "kubernetes"
+	OwnerPortainer = "portainer"
+)
+
+var ownerPrefixes = []struct{ prefix, owner string }{
+	{"io.hass.", OwnerHass},
+	{"com.docker.swarm.", OwnerSwarm},
+	{"io.kubernetes.", OwnerK8s},
+	{"io.portainer.stack", OwnerPortainer},
+}
+
+// OwnerFromLabels names the orchestrator a container's label keys point
+// to, or "".
+func OwnerFromLabels(keys []string) string {
+	for _, k := range keys {
+		for _, p := range ownerPrefixes {
+			if strings.HasPrefix(k, p.prefix) {
+				return p.owner
+			}
+		}
+	}
+	return ""
 }

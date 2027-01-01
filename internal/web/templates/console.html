@@ -13,11 +13,8 @@
 <header class="top">
   <button class="icon tree-toggle" type="button" data-toggle-tree aria-label="Resources">☰</button>
   <a class="brand" href="/" title="labrat {{.Version}}">labrat</a>
-  <nav hx-boost="true" hx-target="#workspace" hx-swap="outerHTML">
-    <a href="/" {{if eq .Path "/"}}class="on"{{end}}>Datacenter</a>
-    <a href="/jobs" {{if eq .Path "/jobs"}}class="on"{{end}}>Tasks</a>
-  </nav>
   <span class="spacer"></span>
+  <button class="icon" type="button" data-density-toggle aria-label="Toggle compact density" title="Toggle compact density">≣</button>
   <button class="icon" type="button" data-theme-toggle aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
   <a class="icon" href="/settings" hx-boost="true" hx-target="#workspace" hx-swap="outerHTML" aria-label="Settings" title="Settings"><svg class="ic"><use href="/static/icons.svg#gear"/></svg></a>
   <form method="post" action="/logout" class="inline" hx-boost="false"><button class="link">Sign out</button></form>
@@ -48,4 +45,4 @@
 {{template "content" .}}
 </main>{{end}}
 
-{{define "tabs"}}<nav class="tabs" role="tablist">{{range .Tabs}}<a href="?tab={{.ID}}" role="tab" {{if eq .ID $.Tab}}class="on" aria-selected="true"{{end}}>{{.Label}}{{if .Count}} <span class="count">{{.Count}}</span>{{end}}</a>{{end}}</nav>{{end}}
+{{define "tabs"}}<nav class="tabs" role="tablist">{{range .Tabs}}<a href="{{if $.TabHrefs}}{{index $.TabHrefs .ID}}{{else}}?tab={{.ID}}{{end}}" role="tab" {{if eq .ID $.Tab}}class="on" aria-selected="true"{{end}}>{{.Label}}{{if .Count}} <span class="count">{{.Count}}</span>{{end}}</a>{{end}}</nav>{{end}}

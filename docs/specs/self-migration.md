@@ -67,15 +67,26 @@ That shapes labrat's strategy:
     on the source node on migration error"). labrat comes back on node1,
     sees the failed task and fails both jobs. Nothing is lost except the
     downtime.
-  - **After step 4** (the start on the target fails): the CT now belongs to
-    the target and stays **stopped**. PVE does not fall back to the source.
+  - **After step 4** (the start on the target fails): *tested 2027-01-02.*
+    The task ends with exit status `migration problems` (not `OK`), the CT
+    now belongs to the target and stays **stopped**, and the replication job
+    has already been flipped to target → source. PVE does not fall back to the source.
     labrat cannot help, because it is not running. Someone has to run
     `pct start 129` on the target, **unless the CT is under PVE HA**, whose
     manager restarts it. This is one reason the HA section below recommends
     HA.
-  - **Shutdown itself fails** (timeout): the source restart for this path
-    goes through `AbstractMigrate`, which has not been read yet. Verify on a
-    throwaway CT before release (see Testing).
+  - **Shutdown itself fails** (timeout): *tested 2027-01-02 on CT 138.*
+    `lxc-stop --nokill --timeout N` fails and the task ends `migration
+    aborted: container did not stop`. PVE does **not** restart or kill the
+    CT. It reads `running`, but systemd inside is in `stopping` and every
+    service has already stopped, so labrat is dead. When the hung stop
+    finishes, the CT powers off and stays off on the source. Recovery needs
+    HA or a person (`pct stop 129 && pct start 129`). A `timeout=20` took
+    47 s in total, so the wall clock is about `timeout` + 25 s.
+    Consequences: the quadlet's stop timeout (podman `StopTimeout`, systemd
+    `TimeoutStopSec`) must stay well under the migrate timeout, and the
+    Resilience check flags a CT with units that have `TimeoutStopSec=infinity`
+    only as a hint, since labrat cannot see inside its own CT's other units.
 
 PVE's own refusals, so labrat can show them before queuing:
 
@@ -145,13 +156,17 @@ privilege and the exact `pveum` command that grants it.
 | Create replication job | `POST /cluster/replication` | `VM.Replicate` on `/vms/{vmid}` (source-verified) |
 | Replicate now | `POST /nodes/{n}/replication/{id}/schedule_now` | `VM.Replicate` on `/vms/{vmid}` (source-verified) |
 | Task status | `GET /nodes/{n}/tasks/{upid}/status` | the token's own task |
-| HA status | `GET /cluster/ha/resources`, `GET /cluster/ha/status/current` | `Sys.Audit` (to verify) |
+| HA status | `GET /cluster/ha/resources`, `GET /cluster/ha/status/current` | `Sys.Audit` on `/` (source-verified) |
 | Reboot node | `POST /nodes/{n}/status` `command=reboot` | `Sys.PowerMgmt` on `/nodes/{n}` |
 | Cluster quorum | `GET /cluster/status` | `Sys.Audit` |
-| Add CT to HA | `POST /cluster/ha/resources` | to verify (expected `Sys.Console` on `/`) |
+| Add CT to HA | `POST /cluster/ha/resources` | `Sys.Console` on `/` (source-verified) |
+| HA relocate | `POST /cluster/ha/resources/{sid}/relocate` `node` | `Sys.Console` on `/` (source-verified) |
 
-The `VM.Migrate` requirement comes from a summary of `API2/LXC.pm`, not the
-verbatim source, so it is listed under Testing to confirm. labrat's
+All privileges above were read from `/usr/share/perl5/PVE/API2` on PVE
+9.2.41 (2027-01-02): `VM.Migrate` on `/vms/{vmid}` for migrate,
+`Sys.PowerMgmt` on `/nodes/{n}` for reboot, `Sys.Audit` on `/` for cluster
+and HA status. `Sys.Console` on `/` is broad, so the HA actions are optional
+and their buttons explain the privilege. labrat's
 recommended role (`LabratOperator`) gains `VM.Migrate` and `VM.Replicate`.
 The README and Settings show the exact `pveum role modify` line. A token
 without them still works for everything else; only the move and replication
@@ -200,7 +215,12 @@ node2". The migrate job's log ends with a link to the apply job.
    and fails the held apply with "labrat did not move: <reason>".
 3. **Replicate now**, if a replication job exists from the source to the
    target: run `schedule_now`, then poll the node's replication status until
-   `last_sync` moves past the call time. The limit is 10 min.
+   `last_sync` moves past the call time. `schedule_now` only flags the job:
+   pvescheduler picks it up on its next minute tick, so the first poll
+   usually shows no `pid` and the old `last_sync` (seen 2027-01-02). Never
+   treat "no pid" as done. The limit is 10 min; on timeout labrat moves on
+   and logs it, because the migrate itself runs the job as its first step
+   (the delta is then sent during downtime instead of before it).
 4. **Record, then move.** Write the job as status `migrating`, with a start
    timestamp. Call migrate and store the UPID the moment it returns. Log
    "labrat stops now; this job resumes on node2". PVE then stops the CT and
@@ -271,11 +291,29 @@ The select lists every eligible node.
 
 Built from the sequence:
 
-- **Replicated to the target:** "about 30–60 s". The parts are the shutdown
-  (labrat's own, about 5 s), the final delta after replicate-now (a few
-  seconds), the config move and the start.
-- **Not replicated:** "labrat is down while 12.4 GiB copies, about 2 min at
-  1 Gbit/s". The size is the sum of the CT's local volume sizes.
+Measured 2027-01-02 (CT 138, 2 GiB rootfs, 642 MB used, migration network
+10.100.254.0/24):
+
+| Move | Task duration | Parts |
+|---|---|---|
+| Not replicated, 642 MB full send | 8 s | shutdown 1 s, copy 2 s, start 2 s |
+| Replicated, 51.5 MB delta | 7 s | shutdown 1 s, delta 1 s, start 2 s |
+| Prod CT 129, not replicated, 3.82 GB | 20–21 s | shutdown 1 s, rest is the copy |
+| HA relocate (replicated) | 28 s until HA shows `started` | adds HA manager polling |
+
+So the fixed cost is about 6 s plus labrat's own shutdown and start; the
+variable cost is the bytes sent.
+
+- **Replicated to the target:** "about 15–30 s": fixed cost plus labrat's
+  start, plus the delta since the last sync at link speed.
+- **Not replicated:** "labrat is down while 3.8 GiB copies, about 20 s". The
+  size is the used size of the CT's local volumes (`zfs get used` is not
+  available over the API, so use the volume `used` from
+  `GET /nodes/{n}/storage/{s}/content`), divided by the datacenter
+  `bwlimit.migration` from `GET /cluster/options` when set (300 MiB/s
+  here), else 110 MB/s for a 1 Gbit/s guess.
+- Note: the replication run inside a migration uses the replication job's
+  own `rate` (none here), not the migration bwlimit.
 - **Once measured:** "last move took 41 s" (`self_last_move`).
 
 ## HA strategy (Settings → labrat's host)
@@ -313,8 +351,13 @@ is a one-click action.
      migrate: `POST /cluster/ha/resources/ct:129/relocate` with the target.
      HA's relocate is a restart migration, so the same sequence applies. The
      resume step then waits for the HA state to be `started` on the target
-     instead of for a UPID. **To verify** on the test CT: the relocate
-     endpoint, its privilege and the task it creates.
+     instead of for a UPID. *Tested 2027-01-02:* the relocate call returns
+     no UPID, only `{requested-node, sid}`. The HA manager then runs three
+     separate tasks: `vzshutdown` on the source, an offline `vzmigrate`, and
+     `vzstart` on the target. It settled in 28 s. labrat therefore stores no
+     UPID for an HA move; `ResumeMigrations` polls
+     `GET /cluster/ha/status/current` until `ct:129` is `started` on a node,
+     and reads the `vzmigrate` task for the downtime log.
 4. **Keep the moves cheap:** the "last move took 41 s" figure, and a
    reminder that replicate-now runs before each move.
 
@@ -480,14 +523,19 @@ node %s manually after migrating guests" becomes a Reboot link.
   - the privilege check and its `pveum` hint.
 - **Fake PVE:** add migrate, the replication endpoints, LXC config, storage,
   network, permissions, and HA resources and status.
-- **Manual, on a throwaway CT, before building the resume path:**
-  1. Confirm `VM.Migrate` is the migrate privilege. Confirm the HA relocate
-     endpoint and its privilege.
-  2. Force a shutdown timeout. Does PVE restart the CT on the source?
-  3. Make the start on the target fail. Confirm the CT is left stopped on
-     the target.
-  4. Time a replicated move against an unreplicated one to calibrate the
-     estimate.
+- **Manual, on a throwaway CT — done 2027-01-02 on CT 138 (since destroyed):**
+  1. Privileges: read from the PVE 9.2.41 API source (see the API table).
+     HA relocate: no UPID, three HA-driven tasks, 28 s.
+  2. Shutdown timeout: migration aborted, CT left half shut down on the
+     source, then off. No restart.
+  3. Start failure on the target (a raw `lxc.hook.pre-start` that failed on
+     node2 only): exit status `migration problems`, CT stopped on the
+     target, replication job flipped.
+  4. Timing: see Downtime estimate.
+  5. Incidental: a migrate of an already stopped CT does an offline move
+     and leaves it stopped, even with `restart=1`. If the CT is not running
+     when the move starts, labrat is not running either, so this only
+     matters for the fake PVE.
 - **Then:** run the dev container on a test CT end to end (move, resume,
   held apply runs). Only after that on prod: move CT 129 node1 → node2 on
   its own, then apply to node1.

@@ -353,7 +353,7 @@ func TestRunningReviewDoesNotGate(t *testing.T) {
 		t.Fatalf("review status %s after refused apply", j.Status)
 	}
 	form.Set("cancel_review", "1")
-	if r := post(t, c, ts, "/hosts/qemu/101/apply", form, ts.URL); !strings.HasPrefix(r.Header.Get("Location"), "/jobs/") {
+	if r := post(t, c, ts, "/hosts/qemu/101/apply", form, ts.URL); !strings.HasPrefix(r.Header.Get("Location"), "/hosts/qemu/101?job=") {
 		t.Fatalf("confirmed apply redirected to %q", r.Header.Get("Location"))
 	}
 	if j, _ := st.Job(ctx, rid); j.Status != "failed" || !strings.Contains(j.Error, "cancelled") {
@@ -868,5 +868,28 @@ func TestAdoptUI(t *testing.T) {
 	_, body = get(t, c, ts.URL+"/settings")
 	if !strings.Contains(body, `name="adopt_dir" value="/srv/compose"`) {
 		t.Error("settings lacks the adopted compose directory")
+	}
+}
+
+func TestReturnTo(t *testing.T) {
+	cases := []struct{ hx, ref, want string }{
+		{"", "", "/hosts/qemu/101"},
+		{"http://labrat.test/hosts/qemu/101?tab=vulns&msg=hi&job=4", "", "/hosts/qemu/101?tab=vulns"},
+		{"", "http://labrat.test/hosts/qemu/101/containers/abc?tab=logs", "/hosts/qemu/101/containers/abc?tab=logs"},
+		{"http://labrat.test/", "", "/hosts/qemu/101"},                   // not this host's page
+		{"http://labrat.test/hosts/qemu/1012", "", "/hosts/qemu/101"},    // a different host
+		{"http://evil.test/hosts/qemu/101?tab=x", "", "/hosts/qemu/101"}, // another origin
+	}
+	for _, c := range cases {
+		r := httptest.NewRequest(http.MethodPost, "http://labrat.test/hosts/qemu/101/scan", nil)
+		if c.hx != "" {
+			r.Header.Set("HX-Current-URL", c.hx)
+		}
+		if c.ref != "" {
+			r.Header.Set("Referer", c.ref)
+		}
+		if got := returnTo(r, "/hosts/qemu/101"); got != c.want {
+			t.Errorf("returnTo(hx=%q ref=%q) = %q, want %q", c.hx, c.ref, got, c.want)
+		}
 	}
 }

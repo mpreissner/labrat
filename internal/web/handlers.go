@@ -770,7 +770,42 @@ func (s *Server) hostAction(w http.ResponseWriter, r *http.Request) {
 		redirectMsg(w, r, back, "err", err.Error())
 		return
 	}
-	http.Redirect(w, r, "/jobs/"+strconv.FormatInt(jobID, 10), http.StatusSeeOther)
+	// Stay on the page the action came from: the job opens in the modal over
+	// it, not over the Datacenter Tasks tab.
+	to := returnTo(r, back)
+	sep := "?"
+	if strings.Contains(to, "?") {
+		sep = "&"
+	}
+	http.Redirect(w, r, to+sep+"job="+strconv.FormatInt(jobID, 10), http.StatusSeeOther)
+}
+
+// returnTo is the page a form was posted from: htmx's HX-Current-URL, else the
+// Referer, when it is one of the host's own pages; fallback otherwise. Flash
+// and job parameters from an earlier action are dropped.
+func returnTo(r *http.Request, fallback string) string {
+	for _, raw := range []string{r.Header.Get("HX-Current-URL"), r.Referer()} {
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Host != "" && u.Host != r.Host) {
+			continue
+		}
+		if u.Path != fallback && !strings.HasPrefix(u.Path, fallback+"/") {
+			continue
+		}
+		q := u.Query()
+		for _, k := range []string{"msg", "err", "job"} {
+			q.Del(k)
+		}
+		to := u.Path
+		if e := q.Encode(); e != "" {
+			to += "?" + e
+		}
+		return to
+	}
+	return fallback
 }
 
 // ---- jobs ----

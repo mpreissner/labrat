@@ -22,11 +22,15 @@ import (
 type kpi struct {
 	Label, Value, Sub, Href string
 	Level                   string // "", "warn" or "bad": the value calls for action
+	Action                  string // names what Level asks for, when the default does not fit
 	Trend                   *trend
 }
 
 // Flag names what Level asks for.
 func (k kpi) Flag() string {
+	if k.Action != "" && k.Level != "" {
+		return k.Action
+	}
 	switch k.Level {
 	case "bad":
 		return "Act now"
@@ -62,12 +66,36 @@ func daysSince(day string, now time.Time) int {
 	return int(now.Sub(t).Hours() / 24)
 }
 
+// fixableSub is the Fixable vulns card's sub-line.
+const fixableSub = "a pending update or image update fixes them"
+
 // staleSecurityDays: a security update pending this long turns compliance red.
 const staleSecurityDays = 14
 
-func bandLevel(band string) string {
-	return lvl(band == "critical", band == "high")
+// exposureKPI is the Exposure card: the band colours the value, while the
+// flag follows what is fixable now (risk.Action).
+func exposureKPI(total, fix risk.Value, href string, tr *trend) kpi {
+	k := kpi{Label: "Exposure", Value: "≈" + total.String(), Sub: exposureSub(total, fix), Href: href, Trend: tr}
+	k.Level, k.Action = risk.Action(total, fix)
+	return k
 }
+
+// kevKPI is a known-exploited card: Act now when a KEV finding has a fix
+// that applies, Mitigate when none does.
+func kevKPI(label, sub, href string, kev, fixKEV int, tr *trend) kpi {
+	k := kpi{Label: label, Value: strconv.Itoa(kev), Sub: sub, Href: href, Trend: tr}
+	switch {
+	case fixKEV > 0:
+		k.Level, k.Action = "bad", risk.ActNow
+	case kev > 0:
+		k.Level, k.Action = "warn", risk.Mitigate
+		k.Sub += " · no fix applicable yet"
+	}
+	return k
+}
+
+// fixNow counts the findings of every source that are fixable now.
+func fixNow(e risk.Exposure) int { return e.OS.Fixable + e.Containers.Fixable + e.Software.Fixable }
 
 func trendOf(tr *trends, pick func(*trends) trend) *trend {
 	if tr == nil {
@@ -102,11 +130,9 @@ func dcKPIs(t totals, x *dcExposure, tr *trends, sec map[string]store.SecPending
 			oldest = p.Since
 		}
 	}
-	exp := kpi{Label: "Exposure", Href: "/?tab=vulns&sort=exposure", Trend: trendOf(tr, func(t *trends) trend { return t.Score })}
+	exp := exposureKPI(x.Value, x.Fix, "/?tab=vulns&sort=exposure", trendOf(tr, func(t *trends) trend { return t.Score }))
 	if x.Scanned == 0 {
 		exp.Value, exp.Sub = "0", "nothing scanned yet: Scan all"
-	} else {
-		exp.Value, exp.Sub, exp.Level = "≈"+x.Value.String(), x.Band+" · likely exploitable", bandLevel(x.Band)
 	}
 	upd := kpi{Label: "Pending updates", Value: strconv.Itoa(t.Updates), Href: "/?tab=hosts&f=updates", Level: lvl(false, secCount > 0),
 		Sub: fmt.Sprintf("%d security", secCount), Trend: trendOf(tr, func(t *trends) trend { return t.Updates })}
@@ -124,9 +150,8 @@ func dcKPIs(t totals, x *dcExposure, tr *trends, sec map[string]store.SecPending
 	}
 	return []kpi{
 		exp,
-		{Label: "Known exploited", Value: strconv.Itoa(t.KEV), Sub: "findings in CISA KEV", Href: "/?tab=vulns&kev=1", Level: lvl(t.KEV > 0, false),
-			Trend: trendOf(tr, func(t *trends) trend { return t.KEV })},
-		{Label: "Fixable vulns", Value: strconv.Itoa(t.Fixable), Sub: "a newer package fixes them", Href: "/?tab=vulns&fix=fixable",
+		kevKPI("Known exploited", "findings in CISA KEV", "/?tab=vulns&kev=1", t.KEV, t.FixKEV, trendOf(tr, func(t *trends) trend { return t.KEV })),
+		{Label: "Fixable vulns", Value: strconv.Itoa(t.Fixable), Sub: fixableSub, Href: "/?tab=vulns&fix=fixable",
 			Trend: trendOf(tr, func(t *trends) trend { return t.Fixable })},
 		upd,
 		{Label: "Need reboot", Value: strconv.Itoa(t.Reboot), Sub: noun(t.Reboot, "host", "hosts"), Href: "/?tab=hosts&f=reboot", Level: lvl(false, t.Reboot > 0),
@@ -154,12 +179,11 @@ func hostKPIs(h *store.Host, tr *trends, sec store.SecPending, now time.Time) []
 	if sc.RebootRequired {
 		reboot.Value, reboot.Sub, reboot.Level = "yes", "required by an update", "warn"
 	}
+	e := risk.ParseExposure(sc.Exposure)
 	return []kpi{
-		{Label: "Exposure", Value: "≈" + x.Value.String(), Sub: x.Band + " · likely exploitable", Href: base + "vulns", Level: bandLevel(x.Band),
-			Trend: trendOf(tr, func(t *trends) trend { return t.Score })},
-		{Label: "Known exploited", Value: strconv.Itoa(sc.VulnKEV), Sub: "findings in CISA KEV", Href: base + "vulns", Level: lvl(sc.VulnKEV > 0, false),
-			Trend: trendOf(tr, func(t *trends) trend { return t.KEV })},
-		{Label: "Fixable vulns", Value: strconv.Itoa(sc.VulnFixable), Sub: "a newer package fixes them", Href: base + "vulns",
+		exposureKPI(x.Value, x.Fix, base+"vulns", trendOf(tr, func(t *trends) trend { return t.Score })),
+		kevKPI("Known exploited", "findings in CISA KEV", base+"vulns", e.KEV(), e.Fixable().KEV, trendOf(tr, func(t *trends) trend { return t.KEV })),
+		{Label: "Fixable vulns", Value: strconv.Itoa(fixNow(e)), Sub: fixableSub, Href: base + "vulns",
 			Trend: trendOf(tr, func(t *trends) trend { return t.Fixable })},
 		{Label: "Pending updates", Value: strconv.Itoa(sc.UpdateCount), Sub: "from the package manager", Href: base + "updates",
 			Trend: trendOf(tr, func(t *trends) trend { return t.Updates })},
@@ -176,7 +200,7 @@ func nodeKPIs(h *store.Host, guests int, roll totals) []kpi {
 	return []kpi{
 		{Label: "Guests", Value: strconv.Itoa(guests), Sub: fmt.Sprintf("%d in scope", roll.InScope), Href: g},
 		{Label: "Guest updates", Value: strconv.Itoa(roll.Updates), Sub: "pending on guests", Href: g},
-		{Label: "Guest KEV", Value: strconv.Itoa(roll.KEV), Sub: "known exploited on guests", Href: g, Level: lvl(roll.KEV > 0, false)},
+		kevKPI("Guest KEV", "known exploited on guests", g, roll.KEV, roll.FixKEV, nil),
 		{Label: "Guests to reboot", Value: strconv.Itoa(roll.Reboot), Sub: noun(roll.Reboot, "guest", "guests"), Href: g, Level: lvl(false, roll.Reboot > 0)},
 		{Label: "Guests failing", Value: strconv.Itoa(roll.Failed), Sub: "with a failed service", Href: g, Level: lvl(roll.Failed > 0, false)},
 		{Label: "Guests not scanned", Value: strconv.Itoa(roll.Unscanned), Sub: "scan them from their page", Href: g, Level: lvl(false, roll.Unscanned > 0)},
@@ -198,6 +222,7 @@ type exposureChart struct {
 	SVG        template.HTML
 	Days       int
 	OS, Ctr    float64 // latest values
+	Fix        float64 // latest fixable-now value; -1 if not recorded yet
 	Href30     string
 	Href90     string
 	HasHistory bool
@@ -236,7 +261,7 @@ func (s *Server) chart(ctx context.Context, hostIDs []string, jobs []*store.Job,
 		}
 	}
 	last := rows[len(rows)-1]
-	c.OS, c.Ctr, c.HasHistory = last.OSScore, last.CtrScore, true
+	c.OS, c.Ctr, c.Fix, c.HasHistory = last.OSScore, last.CtrScore, last.FixScore, true
 	c.SVG = svgArea(rows, marks)
 	return c
 }
@@ -294,6 +319,20 @@ func svgArea(days []store.HostDay, marks []mark) template.HTML {
 	osTop := func(d store.HostDay) float64 { return d.OSScore }
 	poly("a-os", zero, osTop)
 	poly("a-ctr", osTop, func(d store.HostDay) float64 { return d.OSScore + d.CtrScore })
+
+	// the fixable-now part, from the first day it was recorded
+	var fix strings.Builder
+	n := 0
+	for i, d := range days {
+		if d.FixScore < 0 {
+			continue
+		}
+		fmt.Fprintf(&fix, "%.1f,%.1f ", x(i), y(d.FixScore))
+		n++
+	}
+	if n >= 2 {
+		fmt.Fprintf(&sb, `<polyline class="l-fix" points="%s"><title>fixable now</title></polyline>`, strings.TrimSpace(fix.String()))
+	}
 
 	// patch jobs, one marker a day
 	idx := map[string]int{}

@@ -153,7 +153,7 @@ func hostItems(hosts []*store.Host) []hostItem {
 
 // hostFilters are the Hosts tab's chips: key, label.
 var hostFilters = [][2]string{
-	{"kev", "known exploited"}, {"security", "security updates"}, {"fixable", "fixable vulns"}, {"updates", "pending updates"},
+	{"actionable", "fixable now"}, {"kev", "known exploited"}, {"security", "security updates"}, {"fixable", "fixable vulns"}, {"updates", "pending updates"},
 	{"risk", "high patch risk"}, {"reboot", "need reboot"}, {"failed", "failed services"},
 	{"stale", "stale scans"}, {"unscanned", "not scanned"},
 }
@@ -186,6 +186,10 @@ func (it hostItem) matches(f string, now time.Time) bool {
 	switch f {
 	case "kev":
 		return it.X != nil && it.X.Value.KEV > 0
+	case "actionable":
+		// something to do now: a fixable-now share worth a band, or a known
+		// exploited finding to fix or mitigate
+		return it.X != nil && (it.X.Fix.Expected >= risk.BandLow || it.X.Value.KEV > 0)
 	case "security":
 		return it.Sec > 0
 	case "fixable":
@@ -279,8 +283,12 @@ func filterVulns(roll []*rollVuln, q *query) ([]*rollVuln, int) {
 			if v.Fixed == 0 {
 				continue
 			}
+		case "awaiting":
+			if v.Awaiting == 0 {
+				continue
+			}
 		case "open":
-			if v.Fixed == len(v.Hosts) {
+			if v.Unfixed() == 0 {
 				continue
 			}
 		}

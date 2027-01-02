@@ -76,7 +76,7 @@ UI can show where the exposure comes from.
 | Level | Value | Context |
 |---|---|---|
 | Env / image | Σ its findings | — |
-| Container | its image's value | **× 1.5 escape-prone**: privileged, `pid`/`network` = host, Docker socket mounted, or `CAP_SYS_ADMIN`. **× 0.5 stopped.** Both can apply (× 0.75). |
+| Container | its image's value | **× 1.5 escape-prone**: privileged, `pid` = host, Docker socket mounted, or `CAP_SYS_ADMIN` (`network` = host no longer counts: see `exposure-actionability.md`). **× 0.5 stopped.** Both can apply (× 0.75). |
 | Host | OS + Σ containers + software | **+1.0 per running unowned executable, +0.25 per other unowned executable**, at most +5 in all. |
 | Node | its own host + Σ guests | **A privileged LXC counts × 1.5** toward its node: an escape from it is root on the node. |
 | Datacenter | Σ nodes | — |

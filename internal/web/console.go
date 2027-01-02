@@ -293,16 +293,36 @@ type rollHost struct {
 	Name      string
 	Container string // the container it was found in; empty for OS packages
 	Href      string
-	Fixed     bool
+	Fixed     bool   // fixable now: a pending update, or an image update labrat can apply
+	Hold      string // why a fix that exists is not applicable here; "" when fixed or unfixed
 }
 
 type rollVuln struct {
 	store.Vuln
-	Hosts   []rollHost
-	Fixed   int  // where a pending update, or a newer package in the image, fixes it
-	OS      bool // found in OS packages
-	InImage bool // found in container images
+	Hosts    []rollHost
+	Fixed    int      // where it is fixable now
+	Awaiting int      // where a fix exists but none is applicable yet
+	Holds    []string // why, one entry per distinct reason
+	OS       bool     // found in OS packages
+	InImage  bool     // found in container images
 }
+
+// tally counts one place the vuln was found: fixable now, awaiting a fix
+// (hold says why) or neither.
+func (v *rollVuln) tally(fixed bool, hold string) {
+	switch {
+	case fixed:
+		v.Fixed++
+	case hold != "":
+		v.Awaiting++
+		if !contains(v.Holds, hold) {
+			v.Holds = append(v.Holds, hold)
+		}
+	}
+}
+
+// Unfixed is how many places have no fixed version at all.
+func (v *rollVuln) Unfixed() int { return len(v.Hosts) - v.Fixed - v.Awaiting }
 
 // Where the datacenter roll-up finds a vulnerability.
 const (
@@ -354,10 +374,12 @@ func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string
 				rv.KEV = rv.KEV || v.KEV
 				rv.CVSSScore, rv.EPSS = max(rv.CVSSScore, v.CVSSScore), max(rv.EPSS, v.EPSS)
 				fixed := v.Status == store.VulnFixed
-				rv.Hosts = append(rv.Hosts, rollHost{ID: h.ID, Name: h.Name, Href: "/hosts/" + h.ID + "?tab=vulns", Fixed: fixed})
-				if fixed {
-					rv.Fixed++
+				hold := ""
+				if v.Status == store.VulnUnoffered {
+					hold = patch.HoldNotOffered
 				}
+				rv.Hosts = append(rv.Hosts, rollHost{ID: h.ID, Name: h.Name, Href: "/hosts/" + h.ID + "?tab=vulns", Fixed: fixed, Hold: hold})
+				rv.tally(fixed, hold)
 				for _, p := range v.Packages {
 					addPkg(rv, p)
 				}
@@ -371,6 +393,7 @@ func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string
 			return nil, 0, err
 		}
 		for _, c := range cs {
+			ctrHold := patch.ContainerHold(c)
 			ivs, err := s.Store.ImageVulns(ctx, c.ImageID)
 			if err != nil {
 				return nil, 0, err
@@ -392,21 +415,23 @@ func (s *Server) vulnRollup(ctx context.Context, hosts []*store.Host, src string
 					rv.URL = iv.URL
 				}
 				addPkg(rv, iv.Pkg)
-				fixed := iv.Fixed != ""
+				fixed, hold := iv.Fixed != "" && ctrHold == "", ""
+				if iv.Fixed != "" {
+					hold = ctrHold
+				}
 				if i, ok := seen[iv.VulnID]; ok {
-					// the same vuln in another package of this image
-					if fixed && !rv.Hosts[i].Fixed {
-						rv.Hosts[i].Fixed = true
-						rv.Fixed++
+					// the same vuln in another package of this image: the
+					// container's hold is the same, so only a fix can be new
+					if (fixed || hold != "") && !rv.Hosts[i].Fixed && rv.Hosts[i].Hold == "" {
+						rv.Hosts[i].Fixed, rv.Hosts[i].Hold = fixed, hold
+						rv.tally(fixed, hold)
 					}
 					continue
 				}
 				seen[iv.VulnID] = len(rv.Hosts)
 				rv.Hosts = append(rv.Hosts, rollHost{ID: h.ID, Name: h.Name, Container: c.Name,
-					Href: "/hosts/" + h.ID + "/containers/" + c.ID, Fixed: fixed})
-				if fixed {
-					rv.Fixed++
-				}
+					Href: "/hosts/" + h.ID + "/containers/" + c.ID, Fixed: fixed, Hold: hold})
+				rv.tally(fixed, hold)
 			}
 		}
 	}

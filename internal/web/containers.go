@@ -30,6 +30,9 @@ type containerView struct {
 	PatchElig, NextElig containers.Eligibility
 	PatchRisk, NextRisk containers.UpdateRisk
 	ReleaseNotes        string
+	// Hold: why the fixes its image's vulns have upstream cannot reach it
+	// now, or "" when an update applies them or it has none.
+	Hold string
 }
 
 // HasTags: the scan found a newer version tag of any kind.
@@ -51,6 +54,9 @@ func viewContainer(c store.Container, excluded, self bool) containerView {
 		Excluded:  excluded,
 		Self:      self,
 		Running:   c.State == "running" || c.State == "restarting" || c.State == "paused",
+	}
+	if c.Fixable > 0 {
+		v.Hold = patch.ContainerHold(c)
 	}
 	if v.Elig.OK {
 		v.Bulk = patch.BulkSkip(c)

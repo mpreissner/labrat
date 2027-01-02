@@ -1,54 +1,165 @@
 # Self-migration: move labrat off a node before patching it
 
-Status: draft 2027-01-02, awaiting approval. Target: 0.3.0.
+Status: **approved 2027-01-02**, revision 2 with the owner's clarifications.
+Target: 0.3.0.
 
 ## Why
 
 labrat runs as a podman container in CT 129, and CT 129 sits on node1. If
 labrat patches node1, it patches the node it runs on. Upgrades of
-`pve-container`, `lxc-pve` or the kernel can stop or restart guests, which
-kills labrat in the middle of its own apply. As it stands the owner cannot
-use labrat to update node1.
+`pve-container`, `lxc-pve` or the kernel can stop guests, and that kills
+labrat in the middle of its own apply. As things stand, the owner cannot use
+labrat to update node1.
 
 CT 129 is an LXC, so it cannot live-migrate. A **restart migration** works:
-Proxmox stops the CT, moves it and starts it on the target node. That costs
-downtime. ZFS replication shortens the downtime, because the migration then
-sends only the changes made since the last replication run.
+Proxmox stops the CT, moves it and starts it on the target. That costs
+downtime. ZFS replication cuts the downtime, because only the changes made
+since the last replication run have to move.
 
-Owner's ask (2027-01-02): a way to trigger the migration, after which the
-update runs by itself once labrat is back up.
+Owner's asks (2027-01-02):
 
-## Scope
+1. **Move, then apply.** Trigger the migration; the update then runs by
+   itself once labrat is back up.
+2. **Understand PVE's event sequence.** The strategy has to match what PVE
+   actually does (below).
+3. **Detect the deployment.** Is labrat on this cluster at all? If it is,
+   does it run in an LXC, a VM or directly on a node?
+4. **Recommend an HA strategy for labrat in Settings.** That includes setting
+   up ZFS replication for the owner.
+5. **Least privilege.** If the PVE API supports an operation, labrat uses the
+   API, with a scoped token. It uses SSH only for operations the API does
+   not offer.
 
-In scope:
+## PVE's restart-migration sequence
 
-- labrat **in an LXC** on a PVE node (today's deployment).
-- A standalone **Move labrat** action.
-- **Apply to labrat's node**, which moves labrat first and then applies.
-- Replication status and a downtime estimate.
-- Self node last in a multi-host patch run.
+Source: `pve-container` `src/PVE/LXC/Migrate.pm` (HEAD, read 2027-01-02).
+The phases run in this order: `prepare` → `phase1` → (`phase1_cleanup` on
+error | `phase3`) → `final_cleanup`.
 
-Out of scope, and the reason for each:
+| # | Phase | What happens | CT state |
+|---|---|---|---|
+| 1 | prepare | Checks the lock and the mount points. **Stops the CT**: `vm_stop($vmid, 0, $timeout)`, where the timeout is the API's `timeout` and defaults to 180 s | running → **stopped** |
+| 2 | phase1 | Sets `lock: migrate`. Re-checks mount points. **Final replication run** (`run_replication`): only the delta since the last replication snapshot | stopped |
+| 3 | phase1 | **Full copy** (`storage_migrate`) of every local volume that is not replicated. Volumes on shared storage are skipped | stopped |
+| 4 | phase1 | Transfers the replication state, **moves the config** to the target (`move_config_to_node`), and **flips the replication job** so it now runs target → source | stopped, now owned by the target |
+| 5 | phase3 | Frees the source copies of the volumes that were copied in step 3 | stopped |
+| 6 | final_cleanup | `pct unlock` then **`pct start`** on the target, over PVE's own SSH | **running on the target** |
 
-- **labrat in a VM.** A VM can live-migrate with `online=1` at near-zero
-  downtime. This is a follow-up that reuses the same job. Until it exists,
-  applying to the node of a VM-hosted labrat stays allowed, as it is today,
-  with a warning.
-- **labrat running directly on a node**, not in a guest. It cannot move, so
-  the apply is refused with a reason.
-- **Node reboots.** labrat still never reboots nodes. Once labrat can move
-  off a node, a node reboot becomes a natural follow-up spec.
-- **HA-managed CT.** A CT under HA has to move through `ha-manager`
-  (relocate). v1 refuses with a reason; support can be added if it is wanted.
-- **Moving labrat back afterwards.** It stays on the target. A "Move labrat"
-  back is one click.
+The owner's understanding is right. The CT is stopped **before** the final
+delta is sent, so the downtime is:
+
+> shutdown (≤ timeout) + final delta (or full copy) + config move + start
+
+That shapes labrat's strategy:
+
+- **Replicate now, then migrate.** Just before the migrate call, labrat runs
+  the replication job (`schedule_now`) while the CT is still up. That
+  shrinks step 2's delta to the few seconds since, and most of the copying
+  happens outside the downtime. Without replication, step 3 copies the whole
+  disk with labrat down. The modal says so and offers to set up
+  replication.
+- **Fast graceful shutdown.** labrat has to stop well inside the migrate
+  `timeout`. labrat passes `timeout=120`. On SIGTERM it stops taking work,
+  closes the DB and exits, within 30 s.
+- **Failure depends on *when* it fails.**
+  - **Before step 4** (shutdown, replication or copy): `final_cleanup` runs
+    `vm_start` on the **source** ("in restart mode, we start the container
+    on the source node on migration error"). labrat comes back on node1,
+    sees the failed task and fails both jobs. Nothing is lost except the
+    downtime.
+  - **After step 4** (the start on the target fails): the CT now belongs to
+    the target and stays **stopped**. PVE does not fall back to the source.
+    labrat cannot help, because it is not running. Someone has to run
+    `pct start 129` on the target, **unless the CT is under PVE HA**, whose
+    manager restarts it. This is one reason the HA section below recommends
+    HA.
+  - **Shutdown itself fails** (timeout): the source restart for this path
+    goes through `AbstractMigrate`, which has not been read yet. Verify on a
+    throwaway CT before release (see Testing).
+
+PVE's own refusals, so labrat can show them before queuing:
+
+- a bind or device mount point (`mpN` with a host path, or `devN`) without
+  `shared=1` ("cannot migrate local … mount point");
+- local snapshots on storage other than `zfspool` or `btrfs`
+  ("non-migratable snapshot exists");
+- local storage of an unsupported type (anything other than dir, zfspool,
+  lvmthin, lvm or btrfs);
+- linked clones and aliased volumes;
+- an existing lock on the CT.
+
+PVE does not check raw `lxc.*` keys. labrat warns about them, because they
+often point at host paths or devices that don't exist on the target.
+
+## Deployment detection
+
+Today `DetectSelf` matches labrat's hostname (a container's short ID) to a
+container in some host's latest scan. That finds the host but never says
+what kind of deployment it is. The new field is `Self.Deployment`:
+
+| Value | Meaning | How labrat knows |
+|---|---|---|
+| `lxc` | in a container in an LXC guest | the matched host has `Kind == "lxc"` |
+| `vm` | in a container in a QEMU guest | the matched host has `Kind == "qemu"` |
+| `node` | in a container directly on a PVE node | the matched host has `Kind == "node"` |
+| `off-cluster` | not on this cluster | the hostname is a container ID, **every** in-scope, reachable host has a scan with a container listing from the last 24 h, and none of them runs it |
+| `unknown` | cannot tell yet | not in a container, some hosts unscanned or unreachable, or more than one match |
+
+- The override (`self_override`) still wins, and its deployment is derived
+  from the chosen host, or `off-cluster` if the owner picks "not on this
+  cluster" (a new option in the select).
+- `off-cluster` is reported only with the evidence behind it: "checked 14
+  hosts; none runs container 3f9a…". The owner can overrule it.
+- `Self.Node` is the PVE node under labrat, for the `lxc`, `vm` and `node`
+  cases.
+
+What each deployment means for node applies:
+
+- `off-cluster`: every node is safe to patch. No move is needed.
+- `lxc`: applying to `Self.Node` goes through move, then apply (this
+  spec).
+- `vm`: the same job, but a VM can **live-migrate** (`online=1`) at near
+  zero downtime. Built as phase 2 of this spec. Until then, applying to
+  `Self.Node` is refused with "labrat's VM is on node1: migrate it first",
+  plus a Move button that does an online migration.
+- `node`: applying to `Self.Node` is refused. labrat cannot move off its own
+  node. Settings recommends moving labrat into a guest.
+- `unknown`: node applies are allowed as today, with a warning: "labrat
+  could not tell where it runs; if it runs on node1, this apply may stop
+  it".
+
+## Least privilege: API first, SSH only where the API has no call
+
+Every cluster operation this spec adds uses the PVE API with labrat's token.
+SSH, which is root on the node, stays for what the API cannot do: package
+applies and scans inside nodes and LXCs, as today. If the token lacks a
+privilege, labrat does **not** fall back to SSH. It shows the missing
+privilege and the exact `pveum` command that grants it.
+
+| Operation | API call | Privilege |
+|---|---|---|
+| Read CT config, storages, network | `GET /nodes/{n}/lxc/{vmid}/config`, `GET /nodes/{n}/storage`, `GET /nodes/{n}/network` | `VM.Audit`, `Datastore.Audit`, `Sys.Audit` |
+| Check own privileges | `GET /access/permissions` | none beyond the token |
+| Migrate | `POST /nodes/{n}/lxc/{vmid}/migrate` `target, restart=1, timeout=120` | `VM.Migrate` on `/vms/{vmid}`, and `Datastore.AllocateSpace` on target storages |
+| List replication jobs and status | `GET /cluster/replication`, `GET /nodes/{n}/replication` | `VM.Audit` |
+| Create replication job | `POST /cluster/replication` | `VM.Replicate` on `/vms/{vmid}` (source-verified) |
+| Replicate now | `POST /nodes/{n}/replication/{id}/schedule_now` | `VM.Replicate` on `/vms/{vmid}` (source-verified) |
+| Task status | `GET /nodes/{n}/tasks/{upid}/status` | the token's own task |
+| HA status | `GET /cluster/ha/resources`, `GET /cluster/ha/status/current` | `Sys.Audit` (to verify) |
+| Add CT to HA | `POST /cluster/ha/resources` | to verify (expected `Sys.Console` on `/`) |
+
+The `VM.Migrate` requirement comes from a summary of `API2/LXC.pm`, not the
+verbatim source, so it is listed under Testing to confirm. labrat's
+recommended role (`LabratOperator`) gains `VM.Migrate` and `VM.Replicate`.
+The README and Settings show the exact `pveum role modify` line. A token
+without them still works for everything else; only the move and replication
+buttons explain what is missing.
 
 ## How it works
 
 ### The jobs
 
-There is a new job kind, `migrate`, whose host is labrat's own host
-(`lxc/129`). Its options are:
+There is a new job kind, `migrate`, on labrat's own host (`lxc/129`):
 
 ```go
 Migrate *MigrateOptions `json:"migrate,omitempty"`
@@ -56,6 +167,7 @@ Migrate *MigrateOptions `json:"migrate,omitempty"`
 type MigrateOptions struct {
 	Source string `json:"source"`          // node the CT is on at enqueue
 	Target string `json:"target"`          // node to move to
+	Online bool   `json:"online,omitempty"` // phase 2: VM live migration
 	UPID   string `json:"upid,omitempty"`  // the PVE migrate task, once started
 	Then   int64  `json:"then,omitempty"`  // held apply job to release afterwards
 }
@@ -64,214 +176,246 @@ type MigrateOptions struct {
 "Apply to labrat's node" creates two jobs in one transaction:
 
 1. the `migrate` job, status `queued`;
-2. the node `apply` job, with every usual option frozen at enqueue (set,
-   packages, scan ID, confirm name) and `Options.After = <migrate id>`, in a
-   new status, **`held`**.
+2. the node `apply` job, with every option frozen at enqueue (set, packages,
+   scan ID, confirm name), `Options.After = <migrate id>`, and a new status,
+   **`held`**.
 
-The job list and the modal show the held apply as "held: waits for labrat to
-move to node2". The migrate job's log ends with a link to the apply job.
+The job list shows the second one as "held: waits for labrat to move to
+node2". The migrate job's log ends with a link to the apply job.
 
 ### Run order
 
-1. **Drain.** While a migrate job is queued or running, the runner enters
+1. **Drain.** While a migrate job is queued or running, the runner is in
    *moving* mode:
-   - new enqueues (manual, scheduled scans, reviews) are refused with
-     `ErrMoving` ("labrat is moving to node2; try again once it is back");
-   - the scheduler skips its tick;
-   - the migrate job waits until running jobs finish, with the usual per-job
-     timeouts. After 30 minutes it gives up and fails with "other jobs did
-     not finish".
-   Queued jobs would be failed by the restart anyway, so the drain cancels
-   them first, each with the error "cancelled: labrat moved".
-2. **Preconditions** are re-checked at run time (see below). A failure ends
-   the job as failed with the reason, and the held apply fails with
-   "labrat did not move: <reason>".
-3. **Replicate now.** If a replication job exists from the source to the
-   target for this CT, call
-   `POST /nodes/{source}/replication/{id}/schedule_now` and wait for it to
-   finish (at most 10 min). That leaves only seconds of changes for the
-   migration to send.
-4. **Record, then move.** The job is written as status `migrating`. The
-   migration UPID goes into `Options.Migrate.UPID` right after the call
-   returns:
-   ```
-   POST /nodes/{source}/lxc/{vmid}/migrate
-        target={target} restart=1 timeout=120
-   ```
-   The job log says "labrat is stopping now; this job resumes on {target}".
-   PVE then shuts the CT down and labrat gets SIGTERM.
-5. **Shutdown.** Graceful shutdown must not fail the job. The migrate worker
-   sees `ctx` cancelled while the job is `migrating` and returns without
-   writing anything.
+   - new enqueues are refused with `ErrMoving` ("labrat is moving to node2;
+     try again once it is back");
+   - the scheduler skips its ticks;
+   - queued jobs are cancelled ("cancelled: labrat is moving"), because the
+     restart would fail them anyway;
+   - the migrate job waits for running jobs to finish. After 30 min it fails
+     with "other jobs did not finish".
+2. **Preconditions** are re-checked (see below). A failure fails the job
+   and fails the held apply with "labrat did not move: <reason>".
+3. **Replicate now**, if a replication job exists from the source to the
+   target: run `schedule_now`, then poll the node's replication status until
+   `last_sync` moves past the call time. The limit is 10 min.
+4. **Record, then move.** Write the job as status `migrating`, with a start
+   timestamp. Call migrate and store the UPID the moment it returns. Log
+   "labrat stops now; this job resumes on node2". PVE then stops the CT and
+   labrat gets SIGTERM.
+5. **Shutdown.** Graceful shutdown leaves `migrating` jobs untouched and
+   exits quickly (see the sequence section).
 
 ### Resume after restart
 
 `FailStaleJobs` now leaves `migrating` and `held` jobs alone.
 
-A new `Runner.ResumeMigrations(ctx)` runs after `LoadSelf` and before
-`Start`, in a goroutine so it never blocks the web server. For each
-`migrating` job:
+`Runner.ResumeMigrations(ctx)` runs after `LoadSelf` and before `Start`, in
+a goroutine so the web server is up at once. For each `migrating` job:
 
-1. If the job has no UPID, labrat died before PVE accepted the call. Fail it
-   ("migration did not start") and fail its held apply.
-2. Otherwise run `WaitTask(source, upid)`, bounded at 30 min. The task log
-   lives on the source node. If the task failed, fail both jobs and log
-   PVE's exit status.
-3. Run `SyncInventory`, then check that the self host's `Node` is now the
-   target. If it is not, fail both jobs with "labrat is still on {source}".
-4. Log "labrat is back on {target} after {downtime}". The downtime runs from
-   the migrate call to startup; a file-backed timestamp works because the
-   DB moves with the CT. Mark the job done.
-5. Release the held apply: `held` becomes `queued` and the apply is
-   enqueued. The node guard passes because labrat is no longer on that node.
-   The apply then runs exactly as any node apply does today, including the
-   live log streaming from PR #36.
+1. **No UPID:** labrat died before PVE accepted the call. Fail the job with
+   "migration did not start" and fail its held apply.
+2. **Wait for the task:** `WaitTask(source, upid)`, at most 30 min. The task
+   ends only after step 6 of the PVE sequence, so labrat may wait a few
+   seconds after its own start. If the task failed, fail both jobs and log
+   PVE's exit status. Before the config move, PVE has restarted labrat on
+   the source, which is why labrat is able to report this.
+3. **Check the location:** run `SyncInventory`, then confirm `Self.Node` is
+   the target. If it is not, fail both jobs with "labrat is still on
+   node1".
+4. **Done:** log "labrat is back on node2 after 41 s", with the downtime
+   measured from the migrate call to this process's start. Save it as
+   `self_last_move`. Mark the job done.
+5. **Release the held apply:** `held` becomes `queued`, and the apply is
+   enqueued. The self-node guard passes because labrat is no longer on that
+   node. The apply runs and streams its log like any node apply.
 
-Leave moving mode.
+Then leave moving mode. A `migrating` job older than 2 h at startup fails
+as stale; no resume is attempted.
 
-If a `migrating` job is older than 2 h at startup, it fails as stale; no
-resume is attempted.
+### Self-node guard
 
-### If the migration fails
-
-This is an open question to verify on a throwaway CT before building. In
-PVE's LXC migrate, if a restart migration fails after the shutdown, the
-cleanup phase is expected to start the CT again on the source. If that
-holds, labrat comes back on node1, resumes, sees the failed task and fails
-both jobs. Nothing is lost except the downtime.
-
-If PVE leaves the CT stopped, labrat is down until someone runs
-`pct start 129` on whichever node holds it. The spec documents this in the
-migrate job's warning text and in the README. labrat cannot fix it, because
-it is not running.
-
-### Self guard today
-
-- `IsSelfHost` keeps refusing rollback and reboot of CT 129 itself.
-- New: `IsSelfNode(node)`, true when the self host's `Node` equals the node.
-  A node apply on the self node without a migrate job is refused with
-  "labrat runs on node1: use Apply, which moves labrat first". This check
-  closes the gap that exists today, where that apply is simply allowed.
+- `IsSelfHost` still refuses rollback and reboot of CT 129 itself.
+- New: `IsSelfNode(node)`. A node apply on labrat's node that does not come
+  through a migrate job is refused, as the deployment table describes. This
+  closes today's gap, where such an apply is simply allowed.
 
 ## Preconditions
 
-These are checked in the apply/move modal, so refusals show before
-anything is queued, and checked again at run time. Each failure has a
-human-readable reason.
+These run in the modal (so refusals show before anything is queued) and
+again at run time.
 
-| Check | Source | Refusal |
-|---|---|---|
-| Self host detected, kind `lxc` | `Self()` | "labrat's host is unknown" / "labrat runs on a node" |
-| At least one other online node | `Nodes` | "no other online node" |
-| Not HA-managed | `GET /cluster/ha/resources` | "CT 129 is HA-managed" |
-| No bind mounts without `shared=1` (`mpN` with a host path) | `GET /nodes/{n}/lxc/{vmid}/config` | "mp0 is a bind mount of /srv/x on node1" |
-| No `devN` passthrough, no raw `lxc.*` keys | same | "dev0 passes through /dev/x" |
-| Every volume's storage exists and is enabled on the target | config + `GET /nodes/{target}/storage` | "storage local-zfs is not on node3" |
-| The target has the CT's bridges | `GET /nodes/{target}/network` | "vmbr1 is not on node3" |
-| Token can migrate | `GET /access/permissions?path=/vms/{vmid}` has `VM.Migrate` | "the API token lacks VM.Migrate on /vms/129" |
-| The PVE API is not served only by the node being patched | `LABRAT_PVE_URL` host vs. node IPs | warning only (see Risks) |
+| Check | Refusal |
+|---|---|
+| Deployment is `lxc` (or `vm` in phase 2) | "labrat runs on node1 itself and cannot move" |
+| Another online node exists | "no other online node" |
+| Not HA-managed, **or** HA-managed and moved through HA (see HA) | — |
+| No `mpN`/`devN` with a host path and no `shared=1` | "mp0 is a bind mount of /srv/x: mark it shared=1 if the path exists on every node" |
+| No local snapshots unless the storage is zfspool or btrfs | "snapshot pre-upgrade is on local-lvm" |
+| Local storages are of migratable types and exist on the target | "storage local-zfs is not on node3" |
+| The target has the CT's bridges | "vmbr1 is not on node3" |
+| The CT is not locked | "CT 129 is locked (backup)" |
+| The token has `VM.Migrate` (and `Datastore.AllocateSpace` on the target storages) | "the token lacks VM.Migrate on /vms/129: run `pveum …`" |
+| Raw `lxc.*` keys | warning only |
+| `LABRAT_PVE_URL` is served by the node being patched | warning only (see Risks) |
 
 ### Choosing the target
 
-The default target is a node that holds a replication target for this CT,
-newest last sync first. Otherwise it is the online node with the most free
-memory. The modal offers every eligible node in a select.
+The default target is a node that already holds a replica of the CT, newest
+last sync first. Otherwise it is the online node with the most free memory.
+The select lists every eligible node.
 
 ## Downtime estimate
 
-Shown in the modal next to the target:
+Built from the sequence:
 
-- **Replicated to the target:** "about 30–60 s: replication is set up, last
-  sync 4 min ago". The figure is stop + final delta + start; the delta is
-  small after "replicate now".
-- **Not replicated:** "labrat is down while 12.4 GiB copies. At 1 Gbit/s
-  that is about 2 min". The size is the sum of the CT's volume sizes from
-  config.
-- The last real downtime is saved (setting `self_last_move`) and shown once
-  known: "last move took 41 s".
+- **Replicated to the target:** "about 30–60 s". The parts are the shutdown
+  (labrat's own, about 5 s), the final delta after replicate-now (a few
+  seconds), the config move and the start.
+- **Not replicated:** "labrat is down while 12.4 GiB copies, about 2 min at
+  1 Gbit/s". The size is the sum of the CT's local volume sizes.
+- **Once measured:** "last move took 41 s" (`self_last_move`).
 
-## Replication (optional, owner to confirm)
+## HA strategy (Settings → labrat's host)
 
-If no replication job exists and both nodes have the CT's ZFS storage, the
-modal offers **Set up replication to node2 (every 15 min)**. It calls
-`POST /cluster/replication` with `id={vmid}-N`, `target`, `schedule=*/15`.
-The token then needs replication privileges, which still have to be
-verified on PVE 8/9. If the token lacks them, the modal shows the one-line
-`pvesr create-local-job` command to run instead.
+A new Settings section, **Resilience**, shows the detected deployment with
+its evidence, then recommendations for that deployment. Each recommendation
+has a status: done, missing or not possible. Where the API allows it, there
+is a one-click action.
 
-This can be dropped from v1 if the owner prefers to set up replication by
-hand; the status and estimate still show.
+### For `lxc` (today's case)
 
-PVE flips the replication direction on migration by itself, so after a move
-the job replicates node2 → node1.
+1. **ZFS replication to at least one other node**, every 15 min.
+   - Status: the replication jobs for the CT, last sync, duration, failures.
+   - Action: **Set up replication to node2**. It calls
+     `POST /cluster/replication` (`id={vmid}-{n}`, `target`,
+     `schedule=*/15`), then runs it once with `schedule_now` and reports the
+     first full sync.
+   - Not possible when a CT volume is on non-ZFS local storage, or the
+     target node lacks the same ZFS storage. The reason is shown.
+2. **Point labrat at a PVE API address that survives any single node
+   patch**: a second node or a VIP.
+   - Status: whether `LABRAT_PVE_URL` resolves to `Self.Node` or to the node
+     being patched.
+   - Action: none. It is an env change, and the exact line is shown.
+3. **PVE HA for the CT** (optional; recommended with 3 or more nodes):
+   - With HA, a start that fails on the target after a migration is retried
+     by the HA manager. A dead node also restarts labrat elsewhere from its
+     last replica.
+   - Status: quorum and node count, whether `ct:129` is an HA resource, and
+     its group.
+   - Action: **Add labrat to HA**, via `POST /cluster/ha/resources`
+     `sid=ct:129, state=started`, once replication is in place. It is
+     disabled with a reason on a 2-node cluster without a QDevice.
+   - If HA manages the CT, the move goes through HA instead of a plain
+     migrate: `POST /cluster/ha/resources/ct:129/relocate` with the target.
+     HA's relocate is a restart migration, so the same sequence applies. The
+     resume step then waits for the HA state to be `started` on the target
+     instead of for a UPID. **To verify** on the test CT: the relocate
+     endpoint, its privilege and the task it creates.
+4. **Keep the moves cheap:** the "last move took 41 s" figure, and a
+   reminder that replicate-now runs before each move.
 
-## UI
+### For `vm` (phase 2)
 
-- **Node page** (the node labrat is on): a banner reads "labrat runs here
-  (CT 129). Applying moves it to another node first", with a **Move
-  labrat…** button.
+Replication as above, plus live migration. Whether PVE supports **live**
+migration of a QEMU VM with replicated volumes on this PVE version must be
+checked before phase 2 is built. HA as above.
+
+### For `node`
+
+A single recommendation: "labrat runs directly on node1 and cannot move
+when node1 is patched. Run it in an LXC (see README) so labrat can move
+itself." No action.
+
+### For `off-cluster`
+
+"labrat runs outside the cluster: every node can be patched without
+stopping labrat." No action.
+
+### For `unknown`
+
+"labrat could not tell where it runs", the evidence behind that, and the
+host select to set it by hand.
+
+## UI summary
+
+- **Node page** (labrat's node): a banner reads "labrat runs here (CT 129).
+  Applying moves it to node2 first", with a **Move labrat…** button.
 - **Apply modal** for that node: a "labrat moves first" section with the
-  target select, the downtime estimate, the replication status and any
-  refusals. The confirm field is unchanged; the submit button reads "Move
-  labrat and apply".
-- **Settings → labrat's host:** a **Move labrat to…** action, the standalone
-  migrate job, with the same preconditions and estimate.
-- **Multi-host patch modal** (`/patch/{set}`): if the self node is in the
-  batch, its apply is enqueued through the migrate path, last. The migrate
-  job waits for the other applies through the drain. Its target must not be
-  a node in the same batch that is still queued. If every other node is in
-  the batch, the migration goes to the node whose apply finished first.
-- **Job modal across the restart:** the log poll (`/jobs/{id}/log` every
-  2 s) now keeps retrying on network errors instead of stopping. It shows
-  "labrat is moving to node2. This page reconnects by itself", and resumes
-  once labrat answers. Sessions live in SQLite and move with the CT, so the
-  owner stays logged in.
-- **Dashboard / tree:** while moving, the top bar shows "moving to node2".
+  target, the estimate, the replication status and any refusals. The submit
+  button reads "Move labrat and apply".
+- **Settings → labrat's host:** the deployment, the Resilience
+  recommendations, and **Move labrat to…**
+- **Multi-host patch modal** (`/patch/{set}`): the self node's apply goes
+  through the migrate path and runs last. The drain makes the migrate job
+  wait for the other applies. The target is a node from the batch whose
+  apply has already finished, or a node outside the batch.
+- **Job modal across the restart:** the 2 s log poll retries on network
+  errors, showing "labrat is moving to node2. This page reconnects by
+  itself", and picks up once labrat answers. Sessions live in SQLite and
+  move with the CT.
+
+## Out of scope
+
+- **Node reboots.** labrat still never reboots nodes. A follow-up spec can
+  add them now that labrat can move off a node.
+- **Moving labrat back afterwards.** It stays on the target; moving back is
+  one click.
 
 ## Risks
 
-- **The PVE API endpoint.** If `LABRAT_PVE_URL` points at node1 and node1's
-  pve-manager upgrades, API calls during the apply can fail for a moment.
-  The apply itself runs over SSH, so only `WaitTask` and sync are affected,
-  and they retry. The modal warns, and the README recommends pointing
-  labrat at a node other than the one it patches, or at a VIP.
-- **The SSH known_hosts and node addresses** move with the CT. No change is
-  needed.
-- **The apply on node1 restarts guests on node1.** That is the owner's
-  business, as today. labrat is no longer one of those guests.
-- **Two labrat instances** (the dev container plus prod): each has its own
-  self. Only the instance that runs in CT 129 moves CT 129.
+- **The API endpoint.** If `LABRAT_PVE_URL` points at the node being
+  patched and its pve-manager upgrades, API calls can fail briefly. The
+  apply runs over SSH; `WaitTask` and sync retry. This is covered by
+  Resilience item 2.
+- **A start failure after the config move** leaves labrat stopped on the
+  target (sequence step 6). Only HA or a person can recover from that. The
+  migrate modal says so, and Resilience recommends HA.
+- **Two labrat instances** (dev and prod): each detects its own self, so
+  only the instance running in CT 129 moves CT 129.
 
 ## Testing
 
 - **Unit:**
-  - the precondition parser over sample CT configs (bind mount, `shared=1`,
-    dev, raw lxc, storages);
+  - precondition checks over sample CT configs (bind mounts, `shared=1`,
+    dev, raw lxc, snapshots per storage type, storage types);
+  - deployment detection, all five values, including `off-cluster` needing
+    fresh scans of every host;
   - target choice;
-  - the downtime estimate;
+  - the estimate;
   - `FailStaleJobs` skipping `migrating` and `held`;
-  - `ResumeMigrations` against a fake PVE (task OK, task failed, no UPID,
-    stale, still on source), with the held apply released or failed;
-  - drain refusing enqueues;
-  - the node guard on the self node.
-- **Fake PVE:** extend the test client with `Migrate`, `ReplicationJobs`,
-  `ScheduleReplicationNow`, `LXCConfig` and `Permissions`.
-- **Manual, before release:**
-  1. On a throwaway CT, verify what PVE does when a restart migration fails
-     after shutdown (the open question above).
-  2. Run the dev container on a test CT end to end: move, resume, held
-     apply runs.
-  3. Only then on prod: move CT 129 node1 → node2 standalone, then apply to
-     node1.
+  - `ResumeMigrations` (task OK, failed before the move, failed after, no
+    UPID, stale, still on the source) with the held apply released or
+    failed;
+  - the drain;
+  - the self-node guard;
+  - the privilege check and its `pveum` hint.
+- **Fake PVE:** add migrate, the replication endpoints, LXC config, storage,
+  network, permissions, and HA resources and status.
+- **Manual, on a throwaway CT, before building the resume path:**
+  1. Confirm `VM.Migrate` is the migrate privilege. Confirm the HA relocate
+     endpoint and its privilege.
+  2. Force a shutdown timeout. Does PVE restart the CT on the source?
+  3. Make the start on the target fail. Confirm the CT is left stopped on
+     the target.
+  4. Time a replicated move against an unreplicated one to calibrate the
+     estimate.
+- **Then:** run the dev container on a test CT end to end (move, resume,
+  held apply runs). Only after that on prod: move CT 129 node1 → node2 on
+  its own, then apply to node1.
 
 ## Build order
 
-1. PVE client calls: LXC config, migrate, replication list/schedule_now,
-   permissions, node network/storage.
-2. Store: the `held` and `migrating` statuses, `FailStaleJobs`, a
-   transaction that creates the migrate + held pair.
-3. Runner: `migrate` kind, drain and moving mode, `ResumeMigrations`, the
+1. PVE client: LXC config, migrate, the replication endpoints, permissions,
+   node storage and network, HA resources and status.
+2. Deployment detection (`Self.Deployment`, `Self.Node`, evidence) and the
+   Settings Resilience section, read-only at first.
+3. Replication setup action, then the HA add action.
+4. Store: the `held` and `migrating` statuses, `FailStaleJobs`, the
+   migrate + held pair.
+5. Runner: the `migrate` kind, the drain, `ResumeMigrations`, the
    `IsSelfNode` guard.
-4. Web: the node banner, the apply modal section, the settings action, the
-   log poll retry, the multi-host ordering.
-5. Optional replication setup.
+6. Web: node banner, apply modal section, move action, log poll retry,
+   multi-host ordering.
+7. Phase 2: VM live migration.

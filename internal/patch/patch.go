@@ -778,15 +778,19 @@ func (r *Runner) apply(ctx context.Context, j *store.Job, h *store.Host, opts Op
 			r.logf(ctx, j.ID, "upgrading the guest agent: %s", strings.Join(steps[i], " "))
 		}
 		actx, cancel := context.WithTimeout(ctx, 2*time.Hour)
-		res, err := r.Remote.Run(actx, t, script)
+		st := r.newStreamer(ctx, j.ID, nil)
+		res, err := r.Remote.RunStream(actx, t, script, st.line)
 		if errors.Is(err, pve.ErrExecLost) {
 			res, err = r.recoverApply(actx, j.ID, t, script)
+			if err == nil {
+				st.all(res.Stdout)
+			}
 		}
 		cancel()
+		st.finish()
 		if err != nil {
 			return fmt.Errorf("apply: %w%s", err, r.rollbackHint(ctx, j.ID))
 		}
-		r.logOutput(ctx, j.ID, res.Stdout, 300)
 		if s := strings.TrimSpace(res.Stderr); s != "" {
 			r.logf(ctx, j.ID, "stderr: %s", tail(s, 2000))
 		}
@@ -1009,6 +1013,78 @@ func (r *Runner) logOutput(ctx context.Context, jobID int64, out string, maxLine
 		if l = strings.TrimRight(l, " \r"); l != "" {
 			r.Store.Log(context.WithoutCancel(ctx), jobID, "| "+l)
 		}
+	}
+}
+
+// Limits on the output a streamer logs: the first streamHead lines as they
+// come, then, when the command ends, the last streamTail of the rest.
+const streamHead, streamTail = 1000, 100
+
+// streamer logs a remote command's output to a job as it arrives, so a long
+// upgrade shows progress in the job log instead of all at once at the end.
+// Blank lines, and lines keep rejects, are dropped.
+type streamer struct {
+	r     *Runner
+	ctx   context.Context
+	jobID int64
+	keep  func(string) bool
+
+	mu      sync.Mutex
+	n       int      // lines logged
+	skipped int      // lines past streamHead
+	rest    []string // the last streamTail of those
+	done    bool
+}
+
+func (r *Runner) newStreamer(ctx context.Context, jobID int64, keep func(string) bool) *streamer {
+	return &streamer{r: r, ctx: context.WithoutCancel(ctx), jobID: jobID, keep: keep}
+}
+
+func (s *streamer) line(l string) {
+	l = strings.TrimRight(l, " \r")
+	if l == "" || (s.keep != nil && !s.keep(l)) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return
+	}
+	if s.n < streamHead {
+		s.n++
+		s.r.Store.Log(s.ctx, s.jobID, "| "+l)
+		return
+	}
+	s.skipped++
+	s.rest = append(s.rest, l)
+	if len(s.rest) > streamTail {
+		s.rest = s.rest[len(s.rest)-streamTail:]
+	}
+}
+
+// all feeds a whole output through line.
+func (s *streamer) all(out string) {
+	for _, l := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+		s.line(l)
+	}
+}
+
+// finish logs the tail of what went past streamHead.
+func (s *streamer) finish() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return
+	}
+	s.done = true
+	if s.skipped == 0 {
+		return
+	}
+	if omitted := s.skipped - len(s.rest); omitted > 0 {
+		s.r.logf(s.ctx, s.jobID, "… %d lines omitted", omitted)
+	}
+	for _, l := range s.rest {
+		s.r.Store.Log(s.ctx, s.jobID, "| "+l)
 	}
 }
 

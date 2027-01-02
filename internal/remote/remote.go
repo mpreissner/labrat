@@ -13,6 +13,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -103,6 +104,15 @@ func (r *Runner) nodeAddr(node string) string {
 // Run executes script on target. The script is delivered on stdin (or encoded
 // for PowerShell) so no shell quoting of its contents is needed.
 func (r *Runner) Run(ctx context.Context, t Target, script string) (*Result, error) {
+	return r.RunStream(ctx, t, script, nil)
+}
+
+// RunStream is Run that also hands each line of standard output to line, if
+// it is not nil. Over SSH (nodes and LXCs) the lines come as the command
+// prints them; the guest agent returns a VM's output only when the command
+// ends, so there they all come then. Result.Stdout still holds the output.
+// line may be called from another goroutine, and never after RunStream returns.
+func (r *Runner) RunStream(ctx context.Context, t Target, script string, line func(string)) (*Result, error) {
 	switch t.Kind {
 	case "qemu":
 		if r.PVE == nil {
@@ -124,16 +134,21 @@ func (r *Runner) Run(ctx context.Context, t Target, script string) (*Result, err
 		if st.OutTruncated == 1 {
 			res.Stderr += "\n[labrat] guest agent output truncated"
 		}
+		if line != nil {
+			w := &lineWriter{fn: line}
+			_, _ = w.Write([]byte(res.Stdout))
+			w.flush()
+		}
 		return res, nil
 	case "lxc":
-		return r.ssh(ctx, t.Node, "pct exec "+strconv.Itoa(t.VMID)+" -- /bin/sh -s", script)
+		return r.ssh(ctx, t.Node, "pct exec "+strconv.Itoa(t.VMID)+" -- /bin/sh -s", script, line)
 	case "node":
-		return r.ssh(ctx, t.Node, "/bin/sh -s", script)
+		return r.ssh(ctx, t.Node, "/bin/sh -s", script, line)
 	}
 	return nil, fmt.Errorf("unknown target kind %q", t.Kind)
 }
 
-func (r *Runner) ssh(ctx context.Context, node, cmd, stdin string) (*Result, error) {
+func (r *Runner) ssh(ctx context.Context, node, cmd, stdin string, line func(string)) (*Result, error) {
 	addr := r.nodeAddr(node)
 	hostPort := net.JoinHostPort(addr, "22")
 	cfg := &ssh.ClientConfig{
@@ -160,7 +175,13 @@ func (r *Runner) ssh(ctx context.Context, node, cmd, stdin string) (*Result, err
 	}
 	defer sess.Close()
 	var out, errb bytes.Buffer
-	sess.Stdout = &limitedBuffer{buf: &out, max: 64 << 20}
+	var lw *lineWriter
+	if line != nil {
+		lw = &lineWriter{fn: line}
+		sess.Stdout = io.MultiWriter(&limitedBuffer{buf: &out, max: 64 << 20}, lw)
+	} else {
+		sess.Stdout = &limitedBuffer{buf: &out, max: 64 << 20}
+	}
 	sess.Stderr = &limitedBuffer{buf: &errb, max: 4 << 20}
 	sess.Stdin = strings.NewReader(stdin)
 
@@ -170,8 +191,14 @@ func (r *Runner) ssh(ctx context.Context, node, cmd, stdin string) (*Result, err
 	case <-ctx.Done():
 		_ = sess.Signal(ssh.SIGTERM)
 		client.Close()
+		if lw != nil {
+			lw.stop()
+		}
 		return nil, ctx.Err()
 	case err = <-done:
+	}
+	if lw != nil {
+		lw.flush()
 	}
 	res := &Result{Stdout: out.String(), Stderr: errb.String()}
 	var exitErr *ssh.ExitError
@@ -218,6 +245,64 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+// lineWriter calls fn for each complete line written to it. A carriage
+// return starts the line over, as on a terminal, so a progress counter
+// yields its last state. flush hands on a last line with no newline; after
+// stop nothing more is handed on.
+type lineWriter struct {
+	mu      sync.Mutex
+	fn      func(string)
+	partial []byte
+	cr      bool // the last byte was a carriage return
+	stopped bool
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return len(p), nil
+	}
+	for _, b := range p {
+		if w.cr && b != '\n' {
+			w.partial = w.partial[:0]
+		}
+		w.cr = b == '\r'
+		switch b {
+		case '\n':
+			w.emit()
+		case '\r':
+		default:
+			if len(w.partial) < 64<<10 {
+				w.partial = append(w.partial, b)
+			}
+		}
+	}
+	return len(p), nil
+}
+
+// emit hands on the pending line; the caller holds mu.
+func (w *lineWriter) emit() {
+	l := string(w.partial)
+	w.partial = w.partial[:0]
+	w.fn(l)
+}
+
+func (w *lineWriter) flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.stopped && len(w.partial) > 0 {
+		w.emit()
+	}
+	w.stopped = true
+}
+
+func (w *lineWriter) stop() {
+	w.mu.Lock()
+	w.stopped = true
+	w.mu.Unlock()
 }
 
 // EncodePowerShell encodes a script for -EncodedCommand (base64 UTF-16LE).

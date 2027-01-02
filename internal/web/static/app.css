@@ -22,6 +22,7 @@ body.console{height:100vh;overflow:hidden;display:grid;
 body.console.tasks-collapsed{grid-template-rows:40px minmax(0,1fr) 5px 0}
 .top{grid-area:head;display:flex;align-items:center;gap:14px;padding:0 12px;background:var(--head);color:var(--headfg)}
 .top .brand{font-weight:700;font-size:1.05rem;color:var(--headfg)}
+.top .ver{font-size:11px;color:var(--headfg);opacity:.6;margin-left:-4px;font-variant-numeric:tabular-nums}
 .top nav{display:flex;gap:14px}
 .top nav a,.top .link,.top .icon{color:#aab4bf}.top nav a.on{color:#fff;font-weight:600}
 .top .spacer{flex:1}

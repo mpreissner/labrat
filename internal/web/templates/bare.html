@@ -12,7 +12,7 @@
 <body>
 {{if .Authed}}
 <header class="top">
-  <a class="brand" href="/">labrat</a>
+  <a class="brand" href="/" title="labrat {{.Version}}">labrat</a> <span class="ver" title="labrat {{.Version}}">{{vtag .Version}}</span>
   <nav>
     <a href="/" {{if eq .Path "/"}}class="on"{{end}}>Hosts</a>
     <a href="/jobs" {{if eq .Path "/jobs"}}class="on"{{end}}>Jobs</a>

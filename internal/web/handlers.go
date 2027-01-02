@@ -23,7 +23,8 @@ import (
 )
 
 var funcs = template.FuncMap{
-	"ago": ago,
+	"ago":  ago,
+	"vtag": versionTag,
 	"ts": func(ts int64) string {
 		if ts == 0 {
 			return "—"
@@ -83,6 +84,20 @@ func hostIDFromPath(r *http.Request) (string, error) {
 		return "", store.ErrNotFound
 	}
 	return kind + "/" + name, nil
+}
+
+// versionTag is the build version as the header shows it: v0.2.1 for a
+// release, the short commit for a CI build, otherwise as built (dev).
+func versionTag(v string) string {
+	switch {
+	case v == "":
+		return "dev"
+	case v[0] >= '0' && v[0] <= '9':
+		return "v" + v
+	case strings.HasPrefix(v, "ci-") && len(v) > 10:
+		return v[:10]
+	}
+	return v
 }
 
 func ago(ts int64) string {

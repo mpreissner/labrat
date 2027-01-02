@@ -161,7 +161,7 @@ func TestAuthAndPages(t *testing.T) {
 	}
 
 	pages := map[string][]string{
-		"/":                              {"web01", "pve1", "appliance"},
+		"/":                              {"web01", "pve1", "appliance", `<span class="ver" title="labrat test">test</span>`},
 		"/hosts/qemu/101":                {"foo.service", "Debian 13"},
 		"/hosts/qemu/101?tab=updates":    {"openssl"},
 		"/hosts/qemu/101?tab=vulns":      {"CVE-2026-0001", "openssl &lt;bug&gt;"},
@@ -890,6 +890,21 @@ func TestReturnTo(t *testing.T) {
 		}
 		if got := returnTo(r, "/hosts/qemu/101"); got != c.want {
 			t.Errorf("returnTo(hx=%q ref=%q) = %q, want %q", c.hx, c.ref, got, c.want)
+		}
+	}
+}
+
+func TestVersionTag(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                "dev",
+		"dev":             "dev",
+		"0.2.1":           "v0.2.1",
+		"ci-1a3cabb9f0e2": "ci-1a3cabb",
+		"ci-abc":          "ci-abc",
+		"dev-d6f8056":     "dev-d6f8056",
+	} {
+		if got := versionTag(in); got != want {
+			t.Errorf("versionTag(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

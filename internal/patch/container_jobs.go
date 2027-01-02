@@ -267,17 +267,12 @@ func (r *Runner) containerTarget(ctx context.Context, j *store.Job, h *store.Hos
 func (r *Runner) runScript(ctx context.Context, jobID int64, t remote.Target, script string, timeout time.Duration) (*remote.Result, error) {
 	rctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	res, err := r.Remote.Run(rctx, t, script)
+	st := r.newStreamer(ctx, jobID, func(l string) bool { return !strings.HasPrefix(strings.TrimSpace(l), "@@") })
+	res, err := r.Remote.RunStream(rctx, t, script, st.line)
+	st.finish()
 	if err != nil {
 		return nil, err
 	}
-	var lines []string
-	for _, l := range strings.Split(res.Stdout, "\n") {
-		if !strings.HasPrefix(strings.TrimSpace(l), "@@") {
-			lines = append(lines, l)
-		}
-	}
-	r.logOutput(ctx, jobID, strings.Join(lines, "\n"), 300)
 	if s := strings.TrimSpace(res.Stderr); s != "" {
 		r.logf(ctx, jobID, "stderr: %s", tail(s, 2000))
 	}

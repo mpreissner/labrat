@@ -146,6 +146,8 @@ privilege and the exact `pveum` command that grants it.
 | Replicate now | `POST /nodes/{n}/replication/{id}/schedule_now` | `VM.Replicate` on `/vms/{vmid}` (source-verified) |
 | Task status | `GET /nodes/{n}/tasks/{upid}/status` | the token's own task |
 | HA status | `GET /cluster/ha/resources`, `GET /cluster/ha/status/current` | `Sys.Audit` (to verify) |
+| Reboot node | `POST /nodes/{n}/status` `command=reboot` | `Sys.PowerMgmt` on `/nodes/{n}` |
+| Cluster quorum | `GET /cluster/status` | `Sys.Audit` |
 | Add CT to HA | `POST /cluster/ha/resources` | to verify (expected `Sys.Console` on `/`) |
 
 The `VM.Migrate` requirement comes from a summary of `API2/LXC.pm`, not the
@@ -356,10 +358,95 @@ host select to set it by hand.
   itself", and picks up once labrat answers. Sessions live in SQLite and
   move with the CT.
 
+## Node reboot (added 2027-01-02)
+
+The owner wants a **Reboot** button on a PVE node's Summary page, so the
+reboot after an update can be triggered from labrat.
+
+### The job
+
+There is a new job kind, `reboot`, on a `node/*` host. It goes through the
+API only: `POST /nodes/{node}/status` with `command=reboot`, which needs
+`Sys.PowerMgmt` on `/nodes/{node}`. labrat's recommended role gains that
+privilege. Without it the button is disabled, with the usual `pveum` hint.
+
+The job's steps:
+
+1. Re-check the preconditions (below).
+2. Issue the reboot.
+3. Wait for `GET /nodes` to show the node offline, then online. Going
+   offline has a 5 min limit; the whole job has a 20 min limit.
+4. Wait for SSH to answer.
+5. Queue a scan of the node, which clears "reboot required".
+
+The log streams each step: "node2 went offline 12:04:10", "back online
+12:06:55 (2 min 45 s)", "scan queued". The job takes the node's slot
+exclusively, as a node apply does. **Only one node reboot runs at a time
+across the cluster**, and none starts while any node is offline.
+
+### Preconditions and warnings (shown in the modal)
+
+**Refused**
+
+- **Reboot would cost quorum.** `GET /cluster/status`: the remaining
+  votes would fall below quorum. On a 2-node cluster without a QDevice
+  this is a warning instead, because the surviving node keeps its guests
+  running but `/etc/pve` turns read-only until the node returns. The
+  owner confirms it explicitly.
+- **Another node is offline**, or another node reboot or node apply is
+  running.
+- **labrat's own node:**
+  - `lxc` deployment: the button becomes **Move labrat and reboot**,
+    which creates a migrate job plus a `held` reboot job, the same pattern
+    as move-then-apply.
+  - `node` deployment: refused ("labrat would stop and could not see the
+    node come back").
+  - `unknown`: a warning.
+
+**Warned, with the owner confirming by typing the node name**
+
+- **Running guests on the node**, each with what happens to it:
+  - PVE's shutdown ordering stops it and `onboot` starts it again; or
+  - it stays off after the reboot because `onboot=0`; or
+  - it is HA-managed and follows the cluster's HA `shutdown_policy`.
+  The modal suggests migrating guests first. Evacuating guests is not part
+  of this spec: PVE's maintenance mode has no API call and would need SSH,
+  so it would come up for a separate decision.
+- **Reboot required?** The modal shows the last scan's flag and the
+  reason (running kernel vs. installed kernel). Rebooting a node that
+  doesn't need it is allowed, with a note.
+
+### Chained after an apply
+
+The node apply modal's reboot policy, fixed at "never" for nodes today,
+gains `if-required` and `always` for nodes. When the apply finishes and
+the policy calls for it, labrat queues the `reboot` job, with the same
+preconditions checked at that moment. If they fail, the apply still
+succeeds and the log says why the reboot did not run. The old line "reboot
+node %s manually after migrating guests" becomes a Reboot link.
+
+### UI
+
+- **Node Summary:** a **Reboot** button, next to the apply actions, with a
+  "reboot required" badge when the last scan says so.
+- **Modal:** the guest table, the quorum line, any refusals, and the
+  confirm field.
+
+### Testing
+
+- **Unit:**
+  - quorum maths: 2 nodes, 2 nodes with a QDevice, 3 nodes, a node already
+    offline;
+  - guest outcomes (onboot, HA);
+  - the wait loop against a fake PVE (offline then online, never offline,
+    never back);
+  - the chain after an apply;
+  - the self-node cases.
+- **Manual:** reboot a node that has no labrat on it, then node1 through
+  "Move labrat and reboot".
+
 ## Out of scope
 
-- **Node reboots.** labrat still never reboots nodes. A follow-up spec can
-  add them now that labrat can move off a node.
 - **Moving labrat back afterwards.** It stays on the target; moving back is
   one click.
 
@@ -418,4 +505,5 @@ host select to set it by hand.
    `IsSelfNode` guard.
 6. Web: node banner, apply modal section, move action, log poll retry,
    multi-host ordering.
-7. Phase 2: VM live migration.
+7. Node reboot: job, modal, chain after apply, move-then-reboot.
+8. Phase 2: VM live migration.

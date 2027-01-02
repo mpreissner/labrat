@@ -172,7 +172,19 @@
     var ws = document.getElementById("workspace");
     var id = ws && ws.getAttribute("data-open-job");
     if (id) { ws.removeAttribute("data-open-job"); openJob(id); }
+    else openJobFromURL();
   }
+  // An action redirects back to its page with ?job=N: open that job over the
+  // page, then drop the parameter so a reload or Back does not reopen it.
+  function openJobFromURL() {
+    var p = new URLSearchParams(location.search), id = p.get("job");
+    if (!id) return;
+    p.delete("job");
+    var qs = p.toString();
+    history.replaceState(history.state, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
+    openJob(id);
+  }
+  document.addEventListener("htmx:pushedIntoHistory", openJobFromURL);
   document.addEventListener("dblclick", function (e) {
     var tr = e.target.closest("tr[data-job]");
     if (tr) openJob(tr.getAttribute("data-job"));
